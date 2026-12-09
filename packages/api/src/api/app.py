@@ -1,14 +1,15 @@
 import uvicorn
 import json
-import time
 import requests
 import os
 import uuid
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
-base_url = os.getenv('BASE_URL', 'http://localhost') + ':' + os.getenv('DAPR_HTTP_PORT', '3500')
+base_url = os.getenv('DAPR_HTTP_ENDPOINT') or (
+    os.getenv('BASE_URL', 'http://localhost') + ':' + os.getenv('DAPR_HTTP_PORT', '3500')
+)
 
-# Adding app id as part of the header
+# Dapr resolves the target app from this header.
 headers = {'dapr-app-id': 'workflow', 'content-type': 'application/json'}
 
 app = FastAPI(title="Communication API")
@@ -23,18 +24,22 @@ def home():
     order = {'orderId': f"{uuid.uuid4()}"}
 
     # Invoking a service
-    result = requests.post(
-        url='%s/payload' % (base_url),
-        data=json.dumps(order),
-        headers=headers
-    )
+    try:
+        result = requests.post(
+            f'{base_url}/payload',
+            json=order,
+            headers=headers,
+            timeout=5,
+        )
+        result.raise_for_status()
+    except requests.RequestException as exc:
+        raise HTTPException(
+            status_code=503,
+            detail='Could not deliver payload to the workflow service',
+        ) from exc
 
-    if result.ok:
-        print('payload passed: ' + json.dumps(order), flush=True)
-    else:
-        print(f"payload failed {result.text}")
-
-    time.sleep(1)
+    print('payload passed: ' + json.dumps(order), flush=True)
+    return {'success': True, 'orderId': order['orderId']}
 
 
 def main() -> None:
