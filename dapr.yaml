@@ -1,0 +1,10 @@
+version: 1
+apps:
+  - appID: api
+    appDirPath: ./packages/api
+    appPort: 8000
+    command: ["uv", "run", "uvicorn", "api.app:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "src"]
+  - appID: workflow
+    appDirPath: ./packages/workflow
+    appPort: 8001
+    command: ["uv", "run", "uvicorn", "workflow.app:app", "--host", "0.0.0.0", "--port", "8001", "--reload", "--reload-dir", "src"]

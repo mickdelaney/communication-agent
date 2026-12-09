@@ -1,0 +1,22 @@
+[project]
+name = "workflow"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "mick delaney", email = "mickdelaney@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "dapr[fastapi,grpc,workflow]>=1.19.0",
+    "fastapi>=0.165.2",
+    "pydantic>=2.14.4",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+workflow = "workflow.app:main"
+
+[build-system]
+requires = ["uv_build>=0.12.24,<0.13.0"]
+build-backend = "uv_build"
