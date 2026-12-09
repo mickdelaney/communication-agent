@@ -11,8 +11,12 @@ dependencies = [
     "dapr[fastapi,grpc,workflow]>=1.19.0",
     "fastapi>=0.165.2",
     "pydantic>=2.14.4",
+    "service-telemetry",
     "uvicorn>=0.56.0",
 ]
+
+[tool.uv.sources]
+service-telemetry = { workspace = true }
 
 [project.scripts]
 workflow = "workflow.app:main"

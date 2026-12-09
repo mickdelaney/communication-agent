@@ -1,16 +1,24 @@
 import uvicorn
 import os
 import json
+import logging
 from fastapi import FastAPI, Request
+from service_telemetry import configure_telemetry
 
 
 app = FastAPI(title="Communication Workflow")
+configure_telemetry(app, service_name="workflow")
+logger = logging.getLogger(__name__)
 
 
 @app.post('/payload')
 async def getOrder(request: Request):
     data = await request.json()
-    print('Payload received : ' + json.dumps(data), flush=True)
+    logger.info(
+        'Payload received: %s',
+        json.dumps(data),
+        extra={'order_id': data.get('orderId')},
+    )
     return {'success': True}
 
 def main() -> None:

@@ -12,9 +12,13 @@ dependencies = [
     "fastapi>=0.165.2",
     "pydantic>=2.14.4",
     "requests>=2.34.2",
+    "service-telemetry",
     "uuid>=1.30",
     "uvicorn>=0.56.0",
 ]
+
+[tool.uv.sources]
+service-telemetry = { workspace = true }
 
 [project.scripts]
 api = "api.app:main"

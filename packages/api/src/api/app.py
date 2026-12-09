@@ -3,7 +3,11 @@ import json
 import requests
 import os
 import uuid
+import logging
 from fastapi import FastAPI, HTTPException
+from service_telemetry import configure_telemetry
+
+logger = logging.getLogger(__name__)
 
 base_url = os.getenv('DAPR_HTTP_ENDPOINT') or (
     os.getenv('BASE_URL', 'http://localhost') + ':' + os.getenv('DAPR_HTTP_PORT', '3500')
@@ -13,6 +17,7 @@ base_url = os.getenv('DAPR_HTTP_ENDPOINT') or (
 headers = {'dapr-app-id': 'workflow', 'content-type': 'application/json'}
 
 app = FastAPI(title="Communication API")
+configure_telemetry(app, service_name="api", instrument_requests=True)
 
 @app.get('/health')
 def health_check():
@@ -33,12 +38,20 @@ def home():
         )
         result.raise_for_status()
     except requests.RequestException as exc:
+        logger.exception(
+            'Could not deliver payload to the workflow service',
+            extra={'order_id': order['orderId']},
+        )
         raise HTTPException(
             status_code=503,
             detail='Could not deliver payload to the workflow service',
         ) from exc
 
-    print('payload passed: ' + json.dumps(order), flush=True)
+    logger.info(
+        'Payload passed to the workflow service: %s',
+        json.dumps(order),
+        extra={'order_id': order['orderId']},
+    )
     return {'success': True, 'orderId': order['orderId']}
 
 

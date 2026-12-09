@@ -1,0 +1,17 @@
+[project]
+name = "service-telemetry"
+version = "0.1.0"
+description = "Shared OpenTelemetry setup for the communication-agent services"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.165.2",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.46.1",
+    "opentelemetry-instrumentation-fastapi>=0.67b1",
+    "opentelemetry-instrumentation-logging>=0.67b1",
+    "opentelemetry-instrumentation-requests>=0.67b1",
+    "opentelemetry-sdk>=1.46.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.24,<0.13.0"]
+build-backend = "uv_build"

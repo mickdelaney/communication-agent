@@ -1,0 +1,10 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Attach to localhost:5678" type="PythonDapAttachConfiguration" nameIsGenerated="true">
+    <pathMappings>
+      <mapping local="$PROJECT_DIR$" remote="/app" />
+    </pathMappings>
+    <option name="remoteAddress" value="localhost:5678" />
+    <option name="remoteRoot" />
+    <method v="2" />
+  </configuration>
+</component>
