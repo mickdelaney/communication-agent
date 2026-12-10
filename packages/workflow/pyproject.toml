@@ -1,16 +1,14 @@
 [project]
 name = "workflow"
 version = "0.1.0"
-description = "Add your description here"
+description = "Support-ticket durable workflows"
 readme = "README.md"
 authors = [
     { name = "mick delaney", email = "mickdelaney@gmail.com" }
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "dapr[fastapi,grpc,workflow]>=1.19.0",
     "fastapi>=0.165.2",
-    "pydantic>=2.14.4",
     "service-telemetry",
     "uvicorn>=0.56.0",
 ]

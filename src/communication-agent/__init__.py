@@ -1,2 +1,2 @@
 def main() -> None:
-    print("Hello from communication-agent!")
+    print('Hello from communication-agent!')

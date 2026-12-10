@@ -1,17 +1,31 @@
 # Communication Agent
 
-This repo contains two FastAPI services:
+This repo has two Python workspace packages with three FastAPI apps, plus a React portal:
 
-- `api` listens on port `8000` and invokes the workflow service through Dapr.
-- `workflow` listens on port `8001` and receives `/payload` requests.
+- `api` listens on port `8000` and serves the React client API.
+- `api.agent_app` listens on port `8002` and exposes the internal agent API. Dapr workflow execution and Strands governance live in separate workspace packages: [`strands-dapr`](packages/strands-dapr) and [`strands-governance`](packages/strands-governance).
+- `workflow` listens on port `8001` and is the home for support-ticket business workflows. It currently exposes a health endpoint while that workflow is being designed.
+- `clients/portal` is the React client for the planned agent conversation flow.
 
 ## Prerequisites
 
-Install Docker, [Kind](https://kind.sigs.k8s.io/), `kubectl`, the [Dapr CLI](https://docs.dapr.io/getting-started/install-dapr-cli/), and [Tilt](https://docs.tilt.dev/install.html). PyCharm 2026.1 or newer is needed for its **Attach to DAP** debugger configuration.
+Install Docker, [Kind](https://kind.sigs.k8s.io/), `kubectl`, Helm, the [Dapr CLI](https://docs.dapr.io/getting-started/install-dapr-cli/), and [Tilt](https://docs.tilt.dev/install.html). PyCharm 2026.1 or newer is needed for its **Attach to DAP** debugger configuration.
+
+## Python formatting and typing
+
+The workspace installs [Ruff](https://docs.astral.sh/ruff/) for formatting and linting, and [ty](https://docs.astral.sh/ty/) for type checking. Zed is configured to format Python files with Ruff on save and show ty diagnostics while editing.
+
+Run the full Python checks from the repository root:
+
+```bash
+./scripts/check-python.sh
+```
+
+Run one tool directly with `uv run ruff format .`, `uv run ruff check`, or `uv run ty check`.
 
 ## Run in Kind with Tilt
 
-Tilt builds the service images, loads them into Kind, deploys the Kubernetes manifests, forwards app and debugger ports, and syncs Python source changes into running containers. Uvicorn reloads when Tilt syncs changed files.
+Tilt builds the service images, loads them into Kind, deploys the Kubernetes manifests, forwards app, debugger, storage, and database ports, and syncs Python source changes into running containers. Uvicorn reloads when Tilt syncs changed files. It also installs RustFS and PostgreSQL for local development; both use persistent volumes from Kind's `standard` storage class and generated credentials stored only in Kubernetes Secrets.
 
 ### 1. Create or select the Kind cluster
 
@@ -38,23 +52,67 @@ kubectl get pods -n dapr-system
 
 Wait until the Dapr control plane pods are `Running` and `Ready`.
 
-### 3. Start Tilt
+### 3. Configure Dapr's workflow state store
+
+Dapr workflows need a Redis component with actor state enabled. This copies Dapr's development Redis credential into the app namespace without printing it, then applies the state store component:
+
+```bash
+./scripts/dapr-components.sh
+```
+
+### 4. Connect the LocalDevelopment 1Password vault
+
+The agent reads `OPENROUTER_API_KEY` from the `openrouter` Kubernetes Secret. The checked-in External Secrets manifests resolve the same field as `op://LocalDevelopment/openrouter/api-key`; the 1Password service-account token itself is never stored in Git. The setup installs External Secrets Operator and creates the `ClusterSecretStore` from [`k8s/secrets/cluster-secret-store.yaml`](k8s/secrets/cluster-secret-store.yaml).
+
+```bash
+./scripts/secrets.sh
+```
+
+On first setup, enter the 1Password service-account token for the `LocalDevelopment` vault when prompted. The prompt hides the token and the script stores it as a Kubernetes Secret in the Kind cluster. You can also set `OP_SERVICE_ACCOUNT_TOKEN` before running the script. It then waits for the `openrouter` Secret without displaying its value. If you skip the prompt, the script applies the manifests and you can rerun it after providing the token.
+
+### 5. Start Tilt
 
 ```bash
 ./scripts/tilt up
 ```
 
-The repo launcher sets Tilt's UI port to `10351`, so this project can run alongside other Tilt projects using the default `10350` port. You can override it by setting `TILT_PORT` before running the script. Tilt only allows the `kind-communication-agent` context, as configured in [`Tiltfile`](Tiltfile). On the first run it builds both images and deploys the services. Keep Tilt running while developing; its UI shows build/deploy status and streams logs.
+The repo launcher sets Tilt's UI port to `10351`, so this project can run alongside other Tilt projects using the default `10350` port. You can override it by setting `TILT_PORT` before running the script. Tilt only allows the `kind-communication-agent` context, as configured in [`Tiltfile`](Tiltfile). On the first run it builds the service images and deploys the services. Keep Tilt running while developing; its UI shows build/deploy status and streams logs.
 
-Open `http://localhost:8000/health` to check the API, then `http://localhost:8000/` to send a payload. The `/` response contains an `orderId`.
+The standalone RustFS S3 service and PostgreSQL 19 database run independently of Dapr. Tilt forwards their ports to the host:
+
+| Service | Local connection | In-cluster connection |
+| --- | --- | --- |
+| RustFS S3 API | `http://localhost:9000` | `http://rustfs-svc.communication-agent:9000` |
+| RustFS console | `http://localhost:9001/rustfs/console/index.html` | `http://rustfs-svc.communication-agent:9001/rustfs/console/index.html` |
+| PostgreSQL | `localhost:5432` | `postgres.communication-agent:5432` |
+
+RustFS credentials and the PostgreSQL password are generated on first `tilt up` and kept in Kubernetes Secrets. To retrieve the RustFS console credentials locally:
+
+```bash
+kubectl get secret rustfs-credentials -n communication-agent \
+  -o jsonpath='{.data.RUSTFS_ACCESS_KEY}' | base64 --decode; echo
+kubectl get secret rustfs-credentials -n communication-agent \
+  -o jsonpath='{.data.RUSTFS_SECRET_KEY}' | base64 --decode; echo
+```
+
+The database name and username are both `communication_agent`. Retrieve its generated password when configuring a local client:
+
+```bash
+kubectl get secret postgres-credentials -n communication-agent \
+  -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 --decode; echo
+```
+
+The PostgreSQL data claim and RustFS data claim survive `tilt down` while the Kind cluster remains. Deleting the Kind cluster deletes this local development data.
+
+Open `http://localhost:8000/health` to check the API. Support tickets are available under `/support/tickets`; use the React portal to list and submit tickets.
 
 ## OpenTelemetry logs and traces
 
 The local Kind setup runs the standalone Aspire Dashboard as an OTLP receiver. Tilt forwards its UI to [`http://localhost:18888`](http://localhost:18888). The dashboard is configured for anonymous access because it is only exposed through this local development cluster's port forward; do not expose this configuration to an untrusted network.
 
-Both FastAPI services export their Python application logs and HTTP traces to the dashboard. FastAPI instrumentation creates server spans, and the API's `requests` calls are traced as client spans. Dapr sidecars export their service invocation traces to the same OTLP/gRPC endpoint. Python logs include `order_id` as a searchable field and carry the active trace and span IDs for correlation. The shared instrumentation lives in [`packages/telemetry`](packages/telemetry); set `OTEL_EXPORTER_OTLP_ENDPOINT` to enable it. `/health` spans are excluded to keep readiness probe traffic out of the trace list. The dashboard accepts OTLP/gRPC on port `4317` and OTLP/HTTP on port `4318` for other languages.
+The API and workflow FastAPI services export their application logs and HTTP traces to the dashboard. FastAPI instrumentation creates server spans, and the API's `requests` calls are traced as client spans. The agent runner uses its own pinned OpenTelemetry stack; Dapr sidecars export service invocation and workflow traces to the same OTLP/gRPC endpoint. Logs carry active trace and span IDs for correlation; ticket and workflow IDs should be included in relevant application events as those flows are implemented. Shared instrumentation lives in [`packages/telemetry`](packages/telemetry); set `OTEL_EXPORTER_OTLP_ENDPOINT` to enable it. `/health` spans are excluded to keep readiness probe traffic out of the trace list. The dashboard accepts OTLP/gRPC on port `4317` and OTLP/HTTP on port `4318` for other languages.
 
-To inspect a request, open the dashboard and select **Structured Logs** or **Traces**. Then call `http://localhost:8000/`. The API, Dapr invocation, and workflow should appear as services in the trace view. If the API returns a 503, search Structured Logs for `Could not deliver payload to the workflow service`; the exception details are included in the log record.
+To inspect a request, open the dashboard and select **Structured Logs** or **Traces**, then send a message from the portal. The API's Dapr workflow and activity spans should appear in the trace view. If the API returns a 503, search Structured Logs for the matching workflow or OpenRouter error; exception details are included in the log record.
 
 The Dapr tracing configuration is [`k8s/observability.yaml`](k8s/observability.yaml); it samples every trace for this development environment. Dapr sidecar console logs remain available with the `kubectl logs ... -c daprd` commands below; the dashboard receives the app's OTLP logs and Dapr's OTLP traces. Dashboard data is intended for local diagnosis and is not persisted across dashboard pod restarts. Reduce the sampling rate and configure access control before using this setup outside local development.
 
@@ -67,15 +125,16 @@ Tilt forwards these ports to your machine:
 | Service | HTTP | PyCharm debugger |
 | --- | ---: | ---: |
 | API | `localhost:8000` | `localhost:5678` |
+| Agent app (`packages/api`) | `localhost:8002` | `localhost:5680` |
 | Workflow | `localhost:8001` | `localhost:5679` |
 
 In PyCharm, create a **Run | Edit Configurations | Attach to DAP** configuration for each service:
 
-1. Set the remote address to `localhost` and the port to `5678` for API or `5679` for workflow.
+1. Set the remote address to `localhost` and the port to `5678` for API, `5679` for workflow, or `5680` for the agent app.
 2. Add a path mapping from the local repository root to `/app` in the container.
 3. Start the debugger configuration before sending the request that should hit a breakpoint.
 
-Set breakpoints in `packages/api/src/api/app.py` or `packages/workflow/src/workflow/app.py`. To step through the workflow request, attach to both services and call `http://localhost:8000/`. PyCharm's [Attach to DAP](https://www.jetbrains.com/help/pycharm/run-debug-configuration-attach-to-dap.html) configuration connects to the `debugpy` server running with each FastAPI process.
+Set breakpoints in `packages/api/src/api/app.py`, `packages/api/src/api/agent_app.py`, `packages/strands-dapr/src/strands_dapr/runtime.py`, `packages/strands-governance/src/strands_governance/agentltl_hooks.py`, or `packages/workflow/src/workflow/app.py`. Attach to the API debugger for the gateway and the agent-app debugger for the Strands runner, then send a message from the portal. PyCharm's [Attach to DAP](https://www.jetbrains.com/help/pycharm/run-debug-configuration-attach-to-dap.html) configuration connects to the `debugpy` server running with each FastAPI app. Map the local repository root to `/app`.
 
 ## Debugging with Tilt and Kubernetes
 
@@ -87,7 +146,7 @@ kubectl describe pods -n communication-agent
 kubectl get events -n communication-agent --sort-by=.lastTimestamp
 ```
 
-The API and workflow pods each contain the app and a Dapr sidecar. Read their logs separately:
+Each service pod contains the app and a Dapr sidecar. Read their logs separately:
 
 ```bash
 kubectl logs -n communication-agent deployment/api -c api -f
@@ -96,7 +155,7 @@ kubectl logs -n communication-agent deployment/workflow -c workflow -f
 kubectl logs -n communication-agent deployment/workflow -c daprd -f
 ```
 
-After calling the API, the workflow app log should show `Payload received`. If a pod is not ready, check the pod events and the `daprd` logs for sidecar startup or invocation errors.
+After calling the API, the API pod starts a Dapr workflow and its status endpoint returns the final reply when complete. If a pod is not ready, check the pod events and `daprd` logs for sidecar startup or invocation errors. For OpenRouter authentication or model errors, inspect API logs; never print or paste the Secret value.
 
 ## Stop the development environment
 
@@ -122,3 +181,25 @@ dapr run --run-file dapr.yaml --resources-path ./dapr/resources
 ```
 
 The local Dapr resources path avoids loading unrelated components from `~/.dapr/components`.
+
+## React portal
+
+The React client runs separately from Tilt and proxies browser API requests to the FastAPI service on `localhost:8000`:
+
+```bash
+cd clients/portal
+npm install
+npm run dev
+```
+
+Open the Vite URL, usually `http://localhost:5173`. Set `VITE_API_PROXY_TARGET` in `clients/portal/.env.local` if FastAPI is listening elsewhere. `POST /chat` returns a workflow ID immediately, and the client polls `GET /workflows/{workflowId}` until the durable workflow completes. The runner reports lifecycle status and the final answer; it does not stream model token deltas. See [`clients/portal/README.md`](clients/portal/README.md) for the API contract.
+
+## Strands and Dapr Workflow experiment
+
+The ongoing architecture investigation is documented in [Strands and Dapr resilience](docs/architecture/strands-dapr-resilience.md). It covers Strands session recovery, Dapr workflow failure boundaries, and AgentLTL enforcement at tool dispatch, with scenarios and prototype decision gates.
+
+The HTTP apps are in [`packages/api`](packages/api). Dapr workflow execution and RustFS-backed Strands snapshots live in [`strands-dapr`](packages/strands-dapr); AgentLTL's Strands hooks live in [`strands-governance`](packages/strands-governance). The API app composes both. The Dapr adapter uses one activity per complete agent turn, not a step-resumable execution engine.
+
+The HTTP API writes the turn request to RustFS, schedules a workflow with the object key, and returns promptly; the portal polls status for the final answer. Workflow history contains object keys and lifecycle data; Strands owns conversation snapshots in a separate RustFS prefix, and the final answer is stored in RustFS. The activity has no automatic retry policy. A worker failure can fail the turn after an external tool has already acted, so retrying a failed turn may repeat that effect unless the tool itself uses an idempotency key or reconciliation. The session snapshot does not make an in-flight model call or tool call exactly-once. Current progress is workflow lifecycle status rather than live token deltas. For interactive chat, add an SSE event feed for live text and structured UI updates; for generated UI, use standard [A2UI protocol messages](https://github.com/a2ui-project/a2ui/blob/main/specification/v1_0/docs/a2ui_protocol.md) as declarative data rendered through a trusted React component catalog.
+
+The model defaults to `openai/gpt-4o-mini` through OpenRouter and can be changed with `OPENROUTER_MODEL_ID` in the API Deployment. The Strands OpenAI provider uses `https://openrouter.ai/api/v1` as its base URL. See the [Strands OpenAI provider guide](https://strandsagents.com/docs/user-guide/sdk/model-providers/openai/index) and [OpenRouter model endpoint](https://openrouter.ai/openai/gpt-4o-mini).

@@ -1,0 +1,15 @@
+[project]
+name = "strands-dapr"
+version = "0.1.0"
+description = "Project-owned Strands execution adapter for Dapr Workflows"
+requires-python = ">=3.14"
+dependencies = [
+    "boto3>=1.26.0,<2.0.0",
+    "botocore>=1.29.0,<2.0.0",
+    "dapr[grpc,workflow]>=1.19.0",
+    "strands-agents[openai]==1.69.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.24,<0.13.0"]
+build-backend = "uv_build"

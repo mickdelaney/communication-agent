@@ -25,4 +25,4 @@ ENV DEBUG_PORT="${DEBUG_PORT}"
 
 EXPOSE ${APP_PORT} ${DEBUG_PORT}
 
-CMD ["sh", "-c", "exec python -Xfrozen_modules=off -m debugpy --listen 0.0.0.0:${DEBUG_PORT} --configure-subProcess true -m uvicorn ${APP_MODULE} --host 0.0.0.0 --port ${APP_PORT} --reload --reload-dir ${APP_SOURCE} --reload-dir /app/packages/telemetry/src"]
+CMD ["sh", "-c", "exec python -Xfrozen_modules=off -m debugpy --listen 0.0.0.0:${DEBUG_PORT} --configure-subProcess true -m uvicorn ${APP_MODULE} --host 0.0.0.0 --port ${APP_PORT} --reload --reload-dir ${APP_SOURCE} --reload-dir /app/packages/domain/src --reload-dir /app/packages/strands-dapr/src --reload-dir /app/packages/strands-governance/src --reload-dir /app/packages/telemetry/src"]

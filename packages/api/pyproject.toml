@@ -8,17 +8,22 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "dapr[fastapi,grpc,workflow]>=1.19.0",
+    "domain",
     "fastapi>=0.165.2",
-    "pydantic>=2.14.4",
+    "pydantic[email]>=2.14.4",
     "requests>=2.34.2",
     "service-telemetry",
+    "strands-dapr",
+    "strands-governance",
     "uuid>=1.30",
     "uvicorn>=0.56.0",
 ]
 
 [tool.uv.sources]
+domain = { workspace = true }
 service-telemetry = { workspace = true }
+strands-dapr = { workspace = true }
+strands-governance = { workspace = true }
 
 [project.scripts]
 api = "api.app:main"

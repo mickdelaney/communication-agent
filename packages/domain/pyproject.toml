@@ -1,0 +1,13 @@
+[project]
+name = "domain"
+version = "0.1.0"
+description = "Support ticket domain models and persistence operations"
+requires-python = ">=3.14"
+dependencies = [
+    "psycopg[binary]>=3.2,<4",
+    "sqlalchemy>=2.0,<3",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.24,<0.13.0"]
+build-backend = "uv_build"

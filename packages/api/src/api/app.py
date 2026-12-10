@@ -1,11 +1,18 @@
-import uvicorn
-import json
-import requests
-import os
-import uuid
 import logging
+import os
+from contextlib import asynccontextmanager
+from typing import Any
+from uuid import UUID
+
+import requests
+import uvicorn
+from domain.db import SessionLocal, initialize_database
+from domain.tickets import TicketNotFoundError, get_ticket
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 from service_telemetry import configure_telemetry
+
+from .tickets import router as tickets_router
 
 logger = logging.getLogger(__name__)
 
@@ -14,45 +21,71 @@ base_url = os.getenv('DAPR_HTTP_ENDPOINT') or (
 )
 
 # Dapr resolves the target app from this header.
-headers = {'dapr-app-id': 'workflow', 'content-type': 'application/json'}
+agent_headers = {'dapr-app-id': 'agent', 'content-type': 'application/json'}
 
-app = FastAPI(title="Communication API")
-configure_telemetry(app, service_name="api", instrument_requests=True)
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_database()
+    yield
+
+
+app = FastAPI(title='Communication API', lifespan=lifespan)
+configure_telemetry(app, service_name='api', instrument_requests=True)
+app.include_router(tickets_router)
+
+
+class ChatRequest(BaseModel):
+    sessionId: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=20_000)
+    ticketId: UUID | None = None
+
+
+def invoke_agent(path: str, *, method: str, payload: dict[str, Any] | None = None) -> Any:
+    """Call the internal Strands app through Dapr service invocation."""
+    try:
+        response = requests.request(
+            method,
+            f'{base_url}/agent/run{path}',
+            json=payload,
+            headers=agent_headers,
+            timeout=30,
+        )
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as exc:
+        logger.exception('Could not deliver request to the agent app')
+        raise HTTPException(
+            status_code=503,
+            detail='Could not deliver request to the agent app',
+        ) from exc
+
 
 @app.get('/health')
 def health_check():
     """Health check endpoint for the load balancer."""
-    return {"status": "healthy"}
+    return {'status': 'healthy'}
 
-@app.get('/')
-def home():
-    order = {'orderId': f"{uuid.uuid4()}"}
 
-    # Invoking a service
-    try:
-        result = requests.post(
-            f'{base_url}/payload',
-            json=order,
-            headers=headers,
-            timeout=5,
+@app.post('/chat', status_code=202)
+def start_chat(request: ChatRequest):
+    task = request.message
+    if request.ticketId is not None:
+        try:
+            with SessionLocal() as session:
+                get_ticket(session, request.ticketId)
+        except TicketNotFoundError as exc:
+            raise HTTPException(status_code=404, detail='Support ticket not found') from exc
+        task = (
+            f'The user selected support ticket {request.ticketId}. Read it using the '
+            f'get_support_ticket tool before acting.\n\nUser message: {request.message}'
         )
-        result.raise_for_status()
-    except requests.RequestException as exc:
-        logger.exception(
-            'Could not deliver payload to the workflow service',
-            extra={'order_id': order['orderId']},
-        )
-        raise HTTPException(
-            status_code=503,
-            detail='Could not deliver payload to the workflow service',
-        ) from exc
+    return invoke_agent('', method='POST', payload={'session_id': request.sessionId, 'task': task})
 
-    logger.info(
-        'Payload passed to the workflow service: %s',
-        json.dumps(order),
-        extra={'order_id': order['orderId']},
-    )
-    return {'success': True, 'orderId': order['orderId']}
+
+@app.get('/workflows/{workflow_id}')
+def workflow_status(workflow_id: str):
+    return invoke_agent(f'/{workflow_id}', method='GET')
 
 
 def main() -> None:
