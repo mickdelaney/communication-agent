@@ -1,0 +1,65 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: aspire-dashboard
+  namespace: communication-agent
+spec:
+  selector:
+    app: aspire-dashboard
+  ports:
+    - name: ui
+      port: 18888
+      targetPort: ui
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aspire-dashboard
+  namespace: communication-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: aspire-dashboard
+  template:
+    metadata:
+      labels:
+        app: aspire-dashboard
+    spec:
+      containers:
+        - name: dashboard
+          image: mcr.microsoft.com/aspire/dashboard:17.0.0
+          env:
+            - name: ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS
+              value: "true"
+          ports:
+            - name: ui
+              containerPort: 18888
+            - name: otlp-grpc
+              containerPort: 18889
+            - name: otlp-http
+              containerPort: 18890
+          readinessProbe:
+            tcpSocket:
+              port: ui
+            initialDelaySeconds: 3
+            periodSeconds: 5
+---
+apiVersion: dapr.io/v1alpha1
+kind: Configuration
+metadata:
+  name: tracing
+  namespace: communication-agent
+spec:
+  tracing:
+    samplingRate: "1"
+    otel:
+      endpointAddress: aspire-dashboard.communication-agent.svc.cluster.local:4317
+      isSecure: false
+      protocol: grpc

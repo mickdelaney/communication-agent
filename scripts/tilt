@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+
+export TILT_PORT="${TILT_PORT:-10351}"
+exec tilt "$@"
