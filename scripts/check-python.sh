@@ -6,4 +6,4 @@ cd "$repo_root"
 
 uv run ruff format --check
 uv run ruff check
-uv run ty check
+uv check --all-packages

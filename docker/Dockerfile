@@ -1,6 +1,6 @@
-FROM python:3.14-slim
+FROM python:3.15-slim
 
-COPY --from=ghcr.io/astral-sh/uv:0.10.4 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 
 WORKDIR /app
 
@@ -25,4 +25,4 @@ ENV DEBUG_PORT="${DEBUG_PORT}"
 
 EXPOSE ${APP_PORT} ${DEBUG_PORT}
 
-CMD ["sh", "-c", "exec python -Xfrozen_modules=off -m debugpy --listen 0.0.0.0:${DEBUG_PORT} --configure-subProcess true -m uvicorn ${APP_MODULE} --host 0.0.0.0 --port ${APP_PORT} --reload --reload-dir ${APP_SOURCE} --reload-dir /app/packages/domain/src --reload-dir /app/packages/strands-dapr/src --reload-dir /app/packages/strands-governance/src --reload-dir /app/packages/telemetry/src"]
+CMD ["sh", "-c", "exec python -Xfrozen_modules=off -m debugpy --listen 0.0.0.0:${DEBUG_PORT} --configure-subProcess true -m uvicorn ${APP_MODULE} --host 0.0.0.0 --port ${APP_PORT} --reload --reload-dir ${APP_SOURCE} --reload-dir /app/packages/domain/src --reload-dir /app/packages/strands-dapr/src --reload-dir /app/packages/strands-governance/src --reload-dir /app/packages/strands-postgres/src --reload-dir /app/packages/telemetry/src"]

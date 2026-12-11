@@ -1,11 +1,14 @@
 """Support-ticket use cases and lifecycle rules."""
 
+import json
+from hashlib import sha256
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from domain.models import SupportTicket, TicketStatus
+from domain.models import SupportTicket, TicketCreationReceipt, TicketStatus
 
 
 class TicketNotFoundError(LookupError):
@@ -41,7 +44,24 @@ def submit_ticket(
     customer_email: str,
     subject: str,
     description: str,
+    idempotency_key: str | None = None,
 ) -> SupportTicket:
+    values = {
+        'customer_name': customer_name,
+        'customer_email': customer_email,
+        'subject': subject,
+        'description': description,
+    }
+    request_hash = sha256(
+        json.dumps(values, sort_keys=True, separators=(',', ':')).encode()
+    ).hexdigest()
+    if idempotency_key:
+        existing = session.get(TicketCreationReceipt, idempotency_key)
+        if existing is not None:
+            if existing.request_hash != request_hash:
+                raise ValueError('Idempotency key was already used for a different ticket request')
+            return get_ticket(session, existing.ticket_id)
+
     ticket = SupportTicket(
         customer_name=customer_name,
         customer_email=customer_email,
@@ -49,7 +69,29 @@ def submit_ticket(
         description=description,
     )
     session.add(ticket)
-    session.commit()
+    try:
+        session.flush()
+        if idempotency_key:
+            session.add(
+                TicketCreationReceipt(
+                    idempotency_key=idempotency_key,
+                    request_hash=request_hash,
+                    ticket_id=ticket.id,
+                )
+            )
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        if not idempotency_key:
+            raise
+        existing = session.get(TicketCreationReceipt, idempotency_key)
+        if existing is None:
+            raise exc
+        if existing.request_hash != request_hash:
+            raise ValueError(
+                'Idempotency key was already used for a different ticket request'
+            ) from exc
+        return get_ticket(session, existing.ticket_id)
     session.refresh(ticket)
     return ticket
 

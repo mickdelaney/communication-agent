@@ -1,6 +1,10 @@
 """Strands tools for support tickets; all persistence goes through the API."""
 
+import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from hashlib import sha256
 from typing import Any
 
 import requests
@@ -10,6 +14,19 @@ _API_BASE_URL = os.getenv('DAPR_HTTP_ENDPOINT') or (
     'http://127.0.0.1:' + os.getenv('DAPR_HTTP_PORT', '3500')
 )
 _API_HEADERS = {'dapr-app-id': 'api', 'content-type': 'application/json'}
+_IDEMPOTENCY_SCOPE: ContextVar[str | None] = ContextVar(
+    'support_ticket_idempotency_scope', default=None
+)
+
+
+@contextmanager
+def support_ticket_idempotency_scope(scope: str):
+    """Give mutations stable idempotency keys across a retried agent process."""
+    token: Token[str | None] = _IDEMPOTENCY_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _IDEMPOTENCY_SCOPE.reset(token)
 
 
 def _call_api(
@@ -19,12 +36,18 @@ def _call_api(
     payload: dict[str, Any] | None = None,
     params: dict[str, str] | None = None,
 ) -> dict[str, Any] | list[dict[str, Any]]:
+    headers = dict(_API_HEADERS)
+    scope = _IDEMPOTENCY_SCOPE.get()
+    if scope and method.upper() in {'POST', 'PATCH', 'PUT', 'DELETE'}:
+        encoded = json.dumps(payload or {}, sort_keys=True, separators=(',', ':'))
+        operation = f'{method.upper()}:{path}:{encoded}'
+        headers['Idempotency-Key'] = sha256(f'{scope}:{operation}'.encode()).hexdigest()
     response = requests.request(
         method,
         f'{_API_BASE_URL}/support/tickets{path}',
         json=payload,
         params=params,
-        headers=_API_HEADERS,
+        headers=headers,
         timeout=15,
     )
     try:

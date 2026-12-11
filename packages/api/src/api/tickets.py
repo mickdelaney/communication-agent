@@ -16,7 +16,7 @@ from domain.tickets import (
     list_tickets,
     submit_ticket,
 )
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy.orm import Session
 
@@ -67,14 +67,22 @@ def read_tickets(
 
 
 @router.post('', response_model=TicketResponse, status_code=201)
-def create_ticket(request: TicketCreate, session: Session = Depends(get_session)) -> SupportTicket:
-    return submit_ticket(
-        session,
-        customer_name=request.customer_name,
-        customer_email=str(request.customer_email),
-        subject=request.subject,
-        description=request.description,
-    )
+def create_ticket(
+    request: TicketCreate,
+    session: Session = Depends(get_session),
+    idempotency_key: str | None = Header(default=None, alias='Idempotency-Key', max_length=200),
+) -> SupportTicket:
+    try:
+        return submit_ticket(
+            session,
+            customer_name=request.customer_name,
+            customer_email=str(request.customer_email),
+            subject=request.subject,
+            description=request.description,
+            idempotency_key=idempotency_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get('/{ticket_id}', response_model=TicketResponse)
