@@ -9,11 +9,11 @@ This repo has two Python workspace packages with three FastAPI apps, plus a Reac
 
 ## Prerequisites
 
-Install Docker, [Kind](https://kind.sigs.k8s.io/), `kubectl`, Helm, the [Dapr CLI](https://docs.dapr.io/getting-started/install-dapr-cli/), and [Tilt](https://docs.tilt.dev/install.html). PyCharm 2026.1 or newer is needed for its **Attach to DAP** debugger configuration.
+Install [uv 0.12.3 or newer](https://docs.astral.sh/uv/getting-started/installation/), Docker, [Kind](https://kind.sigs.k8s.io/), `kubectl`, Helm, the [Dapr CLI](https://docs.dapr.io/getting-started/install-dapr-cli/), and [Tilt](https://docs.tilt.dev/install.html). PyCharm 2026.1 or newer is needed for its **Attach to DAP** debugger configuration.
 
 ## Python formatting and typing
 
-The workspace installs [Ruff](https://docs.astral.sh/ruff/) for formatting and linting, and [ty](https://docs.astral.sh/ty/) for type checking. Zed is configured to format Python files with Ruff on save and show ty diagnostics while editing.
+The workspace installs [Ruff](https://docs.astral.sh/ruff/) for formatting and linting, and pins [ty](https://docs.astral.sh/ty/) in `uv.lock` for type checking. `uv check` uses that locked ty version and prepares the project environment automatically. Zed is configured to format Python files with Ruff on save and show ty diagnostics while editing.
 
 Run the full Python checks from the repository root:
 
@@ -21,7 +21,7 @@ Run the full Python checks from the repository root:
 ./scripts/check-python.sh
 ```
 
-Run one tool directly with `uv run ruff format .`, `uv run ruff check`, or `uv run ty check`.
+Run the type checker directly with `uv check --all-packages`. Run Ruff directly with `uv run ruff format .` or `uv run ruff check`.
 
 ## Run in Kind with Tilt
 
@@ -194,9 +194,39 @@ npm run dev
 
 Open the Vite URL, usually `http://localhost:5173`. Set `VITE_API_PROXY_TARGET` in `clients/portal/.env.local` if FastAPI is listening elsewhere. `POST /chat` returns a workflow ID immediately, and the client polls `GET /workflows/{workflowId}` until the durable workflow completes. The runner reports lifecycle status and the final answer; it does not stream model token deltas. See [`clients/portal/README.md`](clients/portal/README.md) for the API contract.
 
+## Tests
+
+Run the fast unit suite with:
+
+```bash
+uv run pytest -q
+```
+
+The Docker integration suite uses Testcontainers to start PostgreSQL 19 and a
+worker container. It sends Strands model requests to a local OpenAI-compatible
+stub, so it needs no OpenRouter key. The test pauses the stub at a chosen point,
+force-kills the worker container, starts a replacement, and verifies recovery
+and the committed event history. Docker must be running:
+
+```bash
+RUN_DOCKER_TESTS=1 uv run pytest -q -m docker
+```
+
+The integration suite currently covers a kill while the model request is
+blocked and a kill after the model returns but before PostgreSQL commits the
+step. See [`tests/test_strands_postgres_docker.py`](tests/test_strands_postgres_docker.py).
+
 ## Strands and Dapr Workflow experiment
 
 The ongoing architecture investigation is documented in [Strands and Dapr resilience](docs/architecture/strands-dapr-resilience.md). It covers Strands session recovery, Dapr workflow failure boundaries, and AgentLTL enforcement at tool dispatch, with scenarios and prototype decision gates.
+
+The PostgreSQL-backed Strands process manager is documented in [Strands PostgreSQL process manager](docs/architecture/strands-postgres-process-manager.md). It is an alternate adapter using `agent_processes` as the process stream and `agent_process_events` as the append-only event log; use `POST /chat/process-manager` to compare it with the existing Dapr Workflow path.
+
+The local multi-step workflow crash experiment is documented in [Agent workflow crash experiment](docs/chaos-testing.md). It runs read-only, delayed ticket-analysis activities and exposes per-step progress for observing worker restarts and Dapr workflow replay. The PostgreSQL equivalent starts at `POST /dev/chaos/process-manager/tasks` and is described in the process manager guide.
+
+The PostgreSQL adapter’s multi-step support-triage run is gated by `ENABLE_CHAOS_TESTS` and starts at `POST /dev/chaos/process-manager/tasks`; its four Strands calls commit as separate process events.
+
+The broader failure matrix comparing Strands, Dapr Workflow, and the PostgreSQL process manager is in the [Strands durability chaos-test plan](docs/architecture/strands-durability-chaos-test-plan.md). It covers execution checkpoints, model/tool retry windows, leases, idempotency, storage failures, session growth, and deployment compatibility.
 
 The HTTP apps are in [`packages/api`](packages/api). Dapr workflow execution and RustFS-backed Strands snapshots live in [`strands-dapr`](packages/strands-dapr); AgentLTL's Strands hooks live in [`strands-governance`](packages/strands-governance). The API app composes both. The Dapr adapter uses one activity per complete agent turn, not a step-resumable execution engine.
 
