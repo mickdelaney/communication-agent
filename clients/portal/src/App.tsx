@@ -43,6 +43,7 @@ function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
   const [busy, setBusy] = useState(false)
+  const [executionMode, setExecutionMode] = useState<'postgres' | 'dapr'>('postgres')
   const [apiHealth, setApiHealth] = useState<ApiHealth>('checking')
   const [error, setError] = useState('')
   const [tickets, setTickets] = useState<SupportTicket[]>([])
@@ -124,37 +125,54 @@ function App() {
     ])
 
     try {
-      const response = await fetch('/api/chat', {
+      const usePostgres = executionMode === 'postgres'
+      const response = await fetch(usePostgres ? '/api/chat/process-manager' : '/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(usePostgres ? { 'Idempotency-Key': crypto.randomUUID() } : {}),
+        },
         body: JSON.stringify({ sessionId, message: messageText, ticketId: selectedTicketId || null }),
       })
       if (!response.ok) {
         const detail = await response.json().catch(() => null)
         throw new Error(detail?.detail || `The API returned ${response.status}.`)
       }
-      const started = await response.json() as { workflowId: string; sessionId?: string }
-      if (!started.workflowId) throw new Error('The API response did not include a workflowId.')
+      const started = await response.json() as {
+        workflowId?: string
+        processId?: string
+        sessionId?: string
+      }
+      const executionId = usePostgres ? started.processId : started.workflowId
+      if (!executionId) throw new Error('The API response did not include an execution ID.')
       if (started.sessionId && started.sessionId !== sessionId) setSessionId(started.sessionId)
 
       const deadline = Date.now() + 120_000
       while (Date.now() < deadline) {
         await new Promise((resolve) => window.setTimeout(resolve, 1200))
-        const statusResponse = await fetch(`/api/workflows/${encodeURIComponent(started.workflowId)}`)
+        const statusUrl = usePostgres
+          ? `/api/agent-processes/${encodeURIComponent(executionId)}`
+          : `/api/workflows/${encodeURIComponent(executionId)}`
+        const statusResponse = await fetch(statusUrl)
         if (!statusResponse.ok) throw new Error(`Could not read workflow status (${statusResponse.status}).`)
-        const workflow = await statusResponse.json() as {
+        const status = await statusResponse.json() as {
           status: 'pending' | 'running' | 'completed' | 'failed'
           reply?: string
           error?: string
+          lastError?: string
+          state?: { reply?: string }
         }
-        if (workflow.status === 'completed') {
+        if (status.status === 'completed') {
+          const reply = usePostgres ? status.state?.reply : status.reply
           setMessages((previous) => previous.map((item) => item.id === assistantId
-            ? { ...item, text: workflow.reply || 'The workflow completed without a reply.', time: currentTime(), pending: false }
+            ? { ...item, text: reply || 'The agent completed without a reply.', time: currentTime(), pending: false }
             : item))
           void loadTickets()
           return
         }
-        if (workflow.status === 'failed') throw new Error(workflow.error || 'The agent workflow failed.')
+        if (status.status === 'failed') {
+          throw new Error(status.error || status.lastError || 'The agent run failed.')
+        }
       }
       throw new Error('The agent is taking longer than expected. Check the workflow status and try again.')
     } catch (caught) {
@@ -173,7 +191,10 @@ function App() {
     try {
       const response = await fetch('/api/support/tickets', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': crypto.randomUUID(),
+        },
         body: JSON.stringify(ticketDraft),
       })
       const ticket = await response.json() as SupportTicket & { detail?: string }
@@ -356,6 +377,17 @@ function App() {
             <div className="composer-footer">
               <div className="composer-hints">
                 <button type="button" className="composer-tool" title="Attach a file" disabled>＋</button>
+                <label className="execution-mode-label">Runner
+                  <select
+                    aria-label="Execution adapter"
+                    value={executionMode}
+                    onChange={(event) => setExecutionMode(event.target.value as 'postgres' | 'dapr')}
+                    disabled={busy}
+                  >
+                    <option value="postgres">PostgreSQL process manager</option>
+                    <option value="dapr">Dapr Workflow</option>
+                  </select>
+                </label>
                 {selectedTicketId
                   ? <span className="selected-ticket-hint">Ticket context selected <button type="button" onClick={() => setSelectedTicketId('')} aria-label="Clear selected ticket">×</button></span>
                   : <span>Responses are generated by an AI agent</span>}

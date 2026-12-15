@@ -1,11 +1,8 @@
-# Communication Agent
+# Support Desk Agent Example
 
-This repo has two Python workspace packages with three FastAPI apps, plus a React portal:
+A standalone demonstration of a React client, FastAPI/MCP API, Strands agent, Dapr Workflows, PostgreSQL, and S3-compatible session storage. The example models customer support tickets and task runs using only open-source components and standard interfaces.
 
-- `api` listens on port `8000` and serves the React client API.
-- `api.agent_app` listens on port `8002` and exposes the internal agent API. Dapr workflow execution and Strands governance live in separate workspace packages: [`strands-dapr`](packages/strands-dapr) and [`strands-governance`](packages/strands-governance).
-- `workflow` listens on port `8001` and is the home for support-ticket business workflows. It currently exposes a health endpoint while that workflow is being designed.
-- `clients/portal` is the React client for the planned agent conversation flow.
+The public API and MCP server run on port `8000`. The internal Strands worker runs on port `8002` behind Dapr service invocation. `clients/portal` is the React client. The separate `workflow` service currently provides a health endpoint and is not part of the agent execution path.
 
 ## Prerequisites
 
@@ -192,7 +189,7 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL, usually `http://localhost:5173`. Set `VITE_API_PROXY_TARGET` in `clients/portal/.env.local` if FastAPI is listening elsewhere. `POST /chat` returns a workflow ID immediately, and the client polls `GET /workflows/{workflowId}` until the durable workflow completes. The runner reports lifecycle status and the final answer; it does not stream model token deltas. See [`clients/portal/README.md`](clients/portal/README.md) for the API contract.
+Open the Vite URL, usually `http://localhost:5173`. Set `VITE_API_PROXY_TARGET` in `clients/portal/.env.local` if FastAPI is listening elsewhere. The chat runner selector defaults to the PostgreSQL process manager; choose Dapr Workflow to exercise the alternate adapter. The portal polls the selected adapter's status endpoint for the final answer; it does not stream model token deltas. See [`clients/portal/README.md`](clients/portal/README.md) for the API contract.
 
 ## Tests
 
@@ -202,34 +199,31 @@ Run the fast unit suite with:
 uv run pytest -q
 ```
 
-The Docker integration suite uses Testcontainers to start PostgreSQL 19 and a
-worker container. It sends Strands model requests to a local OpenAI-compatible
-stub, so it needs no OpenRouter key. The test pauses the stub at a chosen point,
-force-kills the worker container, starts a replacement, and verifies recovery
-and the committed event history. Docker must be running:
+The unit suite covers API mutation idempotency and the PostgreSQL process
+manager's transitions, retries, and projection rebuild. The Docker suite uses
+Testcontainers with PostgreSQL and a stub model API:
 
 ```bash
 RUN_DOCKER_TESTS=1 uv run pytest -q -m docker
 ```
 
-The integration suite currently covers a kill while the model request is
-blocked and a kill after the model returns but before PostgreSQL commits the
-step. See [`tests/test_strands_postgres_docker.py`](tests/test_strands_postgres_docker.py).
+## Architecture of the example
 
-## Strands and Dapr Workflow experiment
+This repository is a standalone support-desk example built with FastAPI, Strands, Dapr, PostgreSQL, MCP, and S3-compatible storage interfaces.
 
-The ongoing architecture investigation is documented in [Strands and Dapr resilience](docs/architecture/strands-dapr-resilience.md). It covers Strands session recovery, Dapr workflow failure boundaries, and AgentLTL enforcement at tool dispatch, with scenarios and prototype decision gates.
+- `packages/domain` owns support-ticket ORM models, ticket state transitions, task-run records, and append-only audit events.
+- `packages/api` is the public API and the MCP server. The React client uses HTTP; the Strands agent uses the same API through MCP. Agent mutations do not access PostgreSQL directly.
+- `packages/strands-dapr` schedules and observes Dapr workflows. Workflow history owns execution status; PostgreSQL owns the application task-run record. The default portal route `/chat` uses this adapter.
+- `packages/strands-postgres` provides the alternative event-sourced process manager with leases, retries, and projection rebuild from `agent_process_events`. `/chat/process-manager` runs the support assistant with this adapter; `/dev/chaos/process-manager/tasks` exercises a multi-step read-only workflow.
+- `packages/agent-runtime` contains reusable Strands checkpoint and immutable session-archive primitives. Archives can use local files or S3-compatible storage such as RustFS.
+- `packages/strands-governance` integrates AgentLTL at Strands tool-dispatch hooks. It is a separate concern from workflow durability.
 
-The PostgreSQL-backed Strands process manager is documented in [Strands PostgreSQL process manager](docs/architecture/strands-postgres-process-manager.md). It is an alternate adapter using `agent_processes` as the process stream and `agent_process_events` as the append-only event log; use `POST /chat/process-manager` to compare it with the existing Dapr Workflow path.
+Every ticket mutation accepts an explicit `Idempotency-Key` in its API/MCP signature. The Strands tool adapter creates a stable key from the task-run ID and Strands tool-use ID, then passes it through MCP. PostgreSQL stores the key, request fingerprint, and original response in the same transaction as the ticket change. Repeating the same key and request returns the saved response; reusing it for a different request returns HTTP 409. This key-generation strategy is an example for checkpoint replay; production callers should choose and persist a key that represents their intended business effect.
 
-The local multi-step workflow crash experiment is documented in [Agent workflow crash experiment](docs/chaos-testing.md). It runs read-only, delayed ticket-analysis activities and exposes per-step progress for observing worker restarts and Dapr workflow replay. The PostgreSQL equivalent starts at `POST /dev/chaos/process-manager/tasks` and is described in the process manager guide.
+Both execution adapters remain available for comparison. The Dapr adapter still runs one activity per complete Strands turn. The PostgreSQL support-assistant handler does the same in one process transition, while the read-only triage example commits four separate transitions. In both designs, a crash before the active boundary is committed can repeat the in-flight model work. The checkpoint primitives are present as a reusable package, but are not yet connected to a Dapr model/tool boundary loop. The PostgreSQL event stream gives a smaller, application-owned process manager with explicit state transitions and replayable projections; it also means this project owns leases, retries, concurrency control, and schema evolution. Compare the tradeoffs in [the process-manager design](docs/architecture/strands-postgres-process-manager.md) and [durability test plan](docs/architecture/strands-durability-chaos-test-plan.md).
 
-The PostgreSQL adapter’s multi-step support-triage run is gated by `ENABLE_CHAOS_TESTS` and starts at `POST /dev/chaos/process-manager/tasks`; its four Strands calls commit as separate process events.
+AgentLTL remains an experimental tool-dispatch adapter: the default policy set is empty and its trace is scoped to one invocation. It is not the future Myn governance service, which is also a prototype and is not ready to enforce production policy or approvals. Persisted decisions, permits, and application-specific constraints remain to be designed and tested. For interactive token streaming and structured UI components, add an SSE task-run event feed and render declarative [A2UI protocol messages](https://github.com/a2ui-project/a2ui/blob/main/specification/v1_0/docs/a2ui_protocol.md) through a trusted React component catalog.
 
-The broader failure matrix comparing Strands, Dapr Workflow, and the PostgreSQL process manager is in the [Strands durability chaos-test plan](docs/architecture/strands-durability-chaos-test-plan.md). It covers execution checkpoints, model/tool retry windows, leases, idempotency, storage failures, session growth, and deployment compatibility.
-
-The HTTP apps are in [`packages/api`](packages/api). Dapr workflow execution and RustFS-backed Strands snapshots live in [`strands-dapr`](packages/strands-dapr); AgentLTL's Strands hooks live in [`strands-governance`](packages/strands-governance). The API app composes both. The Dapr adapter uses one activity per complete agent turn, not a step-resumable execution engine.
-
-The HTTP API writes the turn request to RustFS, schedules a workflow with the object key, and returns promptly; the portal polls status for the final answer. Workflow history contains object keys and lifecycle data; Strands owns conversation snapshots in a separate RustFS prefix, and the final answer is stored in RustFS. The activity has no automatic retry policy. A worker failure can fail the turn after an external tool has already acted, so retrying a failed turn may repeat that effect unless the tool itself uses an idempotency key or reconciliation. The session snapshot does not make an in-flight model call or tool call exactly-once. Current progress is workflow lifecycle status rather than live token deltas. For interactive chat, add an SSE event feed for live text and structured UI updates; for generated UI, use standard [A2UI protocol messages](https://github.com/a2ui-project/a2ui/blob/main/specification/v1_0/docs/a2ui_protocol.md) as declarative data rendered through a trusted React component catalog.
+See [Strands and Dapr resilience](docs/architecture/strands-dapr-resilience.md) and the [durability failure matrix](docs/architecture/strands-durability-chaos-test-plan.md) for the decision record and remaining failure scenarios.
 
 The model defaults to `openai/gpt-4o-mini` through OpenRouter and can be changed with `OPENROUTER_MODEL_ID` in the API Deployment. The Strands OpenAI provider uses `https://openrouter.ai/api/v1` as its base URL. See the [Strands OpenAI provider guide](https://strandsagents.com/docs/user-guide/sdk/model-providers/openai/index) and [OpenRouter model endpoint](https://openrouter.ai/openai/gpt-4o-mini).

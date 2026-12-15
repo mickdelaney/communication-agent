@@ -2,10 +2,11 @@
 
 ## Purpose
 
-Establish what survives failures in Strands itself, then compare the behavior of
-the project’s Dapr Workflow and PostgreSQL process-manager adapters. The aim is
-to validate observable recovery properties, not to reproduce Diagrid’s product
-or treat its marketing claims as guarantees for open-source Dapr.
+Establish what survives failures in Strands itself, then compare Dapr Workflow
+with the PostgreSQL event-sourced process manager. Both remain viable options;
+the aim is to validate observable recovery properties and make the tradeoffs
+explicit, not to reproduce Diagrid’s product or treat its marketing claims as
+guarantees for open-source Dapr.
 
 This plan assumes every mutating API has an idempotency mechanism. The suite
 still verifies that retries use the same operation key and that the API returns
@@ -37,9 +38,8 @@ are outside the Kind experiment. [Diagrid claims](https://www.diagrid.io/solutio
 
 ## Comparison modes
 
-Run the same task and injected failure against these modes. Do not compare a
-per-step runner with a whole-turn runner and call that an engine comparison:
-record the checkpoint granularity in every result.
+Run the same task and injected failure against these modes. Record the
+checkpoint granularity in every result.
 
 1. **Strands baseline:** run a Strands turn with its supported RustFS-backed
    session manager, but no durable orchestrator. This establishes its own retry
@@ -47,22 +47,21 @@ record the checkpoint granularity in every result.
 2. **Current Dapr adapter:** one workflow activity wraps the complete Strands
    turn. Its durable checkpoint is the activity result recorded by Dapr; a
    crash inside the turn can repeat the whole turn.
-3. **Current PostgreSQL adapter:** one process transition wraps the complete
-   Strands turn. Its checkpoint is the atomic commit of the event and new stream
-   state; a crash before that commit can repeat the whole turn.
-4. **Stepwise execution:** the Dapr chaos workflow already has four separate
-   read-only activities; `support-ticket-triage` now exercises four separate
-   PostgreSQL process transitions. Align their input ticket and step prompts,
-   then compare the same injected failures. Each transition calls the model
-   and commits its result before the next begins.
+3. **PostgreSQL process manager:** the support assistant runs one whole turn
+   per process transition; the support-ticket triage handler commits four
+   separate read-only transitions. Its stream head and append-only event log
+   are application-owned and can rebuild the process projection.
+4. **Stepwise Dapr target:** one model/tool boundary per Dapr activity, with a
+   persisted Strands checkpoint and session archive. This remains a future
+   implementation; compare it with the working PostgreSQL multi-step triage
+   path when deciding whether Dapr adds enough value.
 
 The current code has different retry defaults that must be recorded in reports:
-the normal Dapr whole-turn workflow has no activity retry policy; the existing
-Dapr chaos workflow retries its activities up to three attempts; the PostgreSQL
-process manager retries handler exceptions up to five attempts with backoff.
-The PostgreSQL manager currently retries all handler exceptions alike, so
-transient-versus-permanent error classification is an experiment and likely a
-follow-up design change, not an existing guarantee.
+the normal Dapr whole-turn workflow has no activity retry policy; the Dapr
+read-only chaos workflow retries its activities up to three attempts; and the
+PostgreSQL manager retries handler failures up to five attempts with backoff.
+The process manager currently retries all handler exceptions alike. Do not
+retry an unknown tool mutation without an API-owned key.
 
 Keep the task read-only for the primary matrix. Add one controlled ticket
 submission/amendment phase only after idempotency instrumentation is available.
@@ -88,7 +87,7 @@ identity, model request ID, tool operation key, and correlation/trace ID to
 logs and events. Capture:
 
 - Dapr workflow history and runtime status for the Dapr mode;
-- `agent_processes` plus the ordered `agent_process_events` stream for PostgreSQL;
+- `agent_task_runs` plus the ordered `agent_task_run_events` stream for application state;
 - model request/response IDs and counts, without logging credentials or full
   sensitive prompts;
 - API idempotency key, operation hash, resource ID, and whether the API applied
@@ -206,4 +205,3 @@ side-effects safe. See [Dapr Workflow features](https://docs.dapr.io/developing-
 - [Diagrid Python AI: durable Strands agent implementation](https://github.com/diagridio/python-ai/blob/main/diagrid/agent/strands/durable_agent.py)
 - [Dapr Workflow features and concepts](https://docs.dapr.io/developing-applications/building-blocks/workflow/workflow-features-concepts/)
 - [Current Dapr crash experiment](../chaos-testing.md)
-- [PostgreSQL Strands process manager](strands-postgres-process-manager.md)

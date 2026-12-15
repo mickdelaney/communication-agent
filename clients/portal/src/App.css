@@ -314,6 +314,8 @@
 .composer-footer, .composer-hints, .send-area { display: flex; align-items: center; }
 .composer-footer { justify-content: space-between; }
 .composer-hints { gap: 9px; color: #a5aaa2; font-size: 8px; }
+.execution-mode-label { display: inline-flex; align-items: center; gap: 4px; color: #92988e; font-size: 8px; }
+.execution-mode-label select { max-width: 125px; border: 0; background: transparent; color: #667064; font: inherit; outline-color: #78917b; }
 .composer-tool { display: grid; place-items: center; width: 23px; height: 23px; border: 1px solid #e9ebe5; border-radius: 6px; color: #8b958a; background: #fbfcf9; font-size: 15px; }
 .send-area { gap: 11px; }
 .enter-hint { color: #aeb2aa; font-size: 8px; }
