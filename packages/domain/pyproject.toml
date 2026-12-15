@@ -2,7 +2,7 @@
 name = "domain"
 version = "0.1.0"
 description = "Support ticket domain models and persistence operations"
-requires-python = ">=3.15"
+requires-python = ">=3.14,<3.15"
 dependencies = [
     "psycopg[binary]>=3.2,<4",
     "sqlalchemy>=2.0,<3",

@@ -48,6 +48,7 @@ docker_build(
     },
     live_update=[
         sync('packages/api/src', '/app/packages/api/src'),
+        sync('packages/agent-runtime/src', '/app/packages/agent-runtime/src'),
         sync('packages/strands-dapr/src', '/app/packages/strands-dapr/src'),
         sync('packages/strands-governance/src', '/app/packages/strands-governance/src'),
         sync('packages/strands-postgres/src', '/app/packages/strands-postgres/src'),

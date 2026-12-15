@@ -2,10 +2,10 @@
 name = "strands-governance"
 version = "0.1.0"
 description = "AgentLTL governance hooks for Strands Agents"
-requires-python = ">=3.15"
+requires-python = ">=3.14,<3.15"
 dependencies = [
     "agentltl==0.2.1",
-    "strands-agents==1.69.0",
+    "strands-agents==1.64.0",
 ]
 
 [build-system]
