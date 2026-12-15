@@ -42,10 +42,13 @@ def process_worker_image():
 @pytest.mark.skipif(
     not DOCKER_ENABLED, reason='set RUN_DOCKER_TESTS=1 to run Docker integration tests'
 )
-@pytest.mark.parametrize('crash_phase', ['during_model_request', 'after_model_before_commit'])
-def test_postgres_strands_worker_recovers_after_container_kill(
+@pytest.mark.parametrize(
+    'scenario',
+    ['normal_completion', 'during_model_request', 'after_model_before_commit'],
+)
+def test_postgres_strands_worker_completes_or_recovers_after_container_kill(
     process_worker_image: str,
-    crash_phase: str,
+    scenario: str,
 ) -> None:
     stub = OpenAIStreamingStub()
     stub.start()
@@ -74,7 +77,7 @@ def test_postgres_strands_worker_recovers_after_container_kill(
             metadata={
                 'fault_step': 1,
                 'delay_seconds': 0,
-                'post_model_delay_seconds': 30 if crash_phase == 'after_model_before_commit' else 0,
+                'post_model_delay_seconds': 30 if scenario == 'after_model_before_commit' else 0,
             },
             idempotency_key=f'crash-test-{uuid4()}',
         )
@@ -99,32 +102,37 @@ def test_postgres_strands_worker_recovers_after_container_kill(
             return container.start()
 
         try:
-            stub.block_next_request()
+            if scenario != 'normal_completion':
+                stub.block_next_request()
             worker = start_worker()
             _wait_for_log(worker, 'PG_AGENT_WORKER_READY', timeout_seconds=30)
-            assert stub.wait_until_request_blocked(timeout=60), (
-                'Worker never reached the model stub'
-            )
+            if scenario == 'normal_completion':
+                completed = _wait_for_process(
+                    runtime, process_id, ProcessStatus.COMPLETED.value, timeout_seconds=120
+                )
+            else:
+                assert stub.wait_until_request_blocked(timeout=60), (
+                    'Worker never reached the model stub'
+                )
+                running = runtime.get(process_id)
+                assert running['status'] == ProcessStatus.RUNNING.value
+                assert running['state']['step_number'] == 1
 
-            running = runtime.get(process_id)
-            assert running['status'] == ProcessStatus.RUNNING.value
-            assert running['state']['step_number'] == 1
+                if scenario == 'after_model_before_commit':
+                    stub.release_request()
+                    _wait_for_log(worker, 'Support triage model returned', timeout_seconds=30)
+                worker.get_wrapped_container().kill(signal='SIGKILL')
+                worker.stop()
+                worker = None
+                if scenario == 'during_model_request':
+                    stub.release_request()
 
-            if crash_phase == 'after_model_before_commit':
-                stub.release_request()
-                _wait_for_log(worker, 'Support triage model returned', timeout_seconds=30)
-            worker.get_wrapped_container().kill(signal='SIGKILL')
-            worker.stop()
-            worker = None
-            if crash_phase == 'during_model_request':
-                stub.release_request()
-
-            _wait_until_lease_expired(engine, process_id, timeout_seconds=30)
-            replacement = start_worker()
-            _wait_for_log(replacement, 'PG_AGENT_WORKER_READY', timeout_seconds=30)
-            completed = _wait_for_process(
-                runtime, process_id, ProcessStatus.COMPLETED.value, timeout_seconds=120
-            )
+                _wait_until_lease_expired(engine, process_id, timeout_seconds=30)
+                replacement = start_worker()
+                _wait_for_log(replacement, 'PG_AGENT_WORKER_READY', timeout_seconds=30)
+                completed = _wait_for_process(
+                    runtime, process_id, ProcessStatus.COMPLETED.value, timeout_seconds=120
+                )
 
             events = runtime.events(process_id)
             step_events = [
@@ -137,7 +145,8 @@ def test_postgres_strands_worker_recovers_after_container_kill(
                 _step_from_prompt(_last_user_prompt(request)) for request in stub.requests
             )
 
-            assert len(lease_recoveries) == 1
+            expected_first_attempt = 1 if scenario == 'normal_completion' else 2
+            assert len(lease_recoveries) == (0 if scenario == 'normal_completion' else 1)
             assert [event['protojson']['data']['stepNumber'] for event in step_events] == [
                 1,
                 2,
@@ -145,14 +154,17 @@ def test_postgres_strands_worker_recovers_after_container_kill(
                 4,
             ]
             assert [event['protojson']['data']['handlerAttempt'] for event in step_events] == [
-                2,
+                expected_first_attempt,
                 1,
                 1,
                 1,
             ]
-            assert counts_by_step == Counter({1: 2, 2: 1, 3: 1, 4: 1})
-            assert len(stub.requests) == 5
-            assert completed['state']['completed_steps'][0]['analysis'] == 'stub-answer-2-step-1'
+            expected_counts = Counter({1: expected_first_attempt, 2: 1, 3: 1, 4: 1})
+            assert counts_by_step == expected_counts
+            assert len(stub.requests) == sum(expected_counts.values())
+            assert completed['state']['completed_steps'][0]['analysis'] == (
+                f'stub-answer-{expected_first_attempt}-step-1'
+            )
             assert completed['state']['step_number'] is None
         finally:
             stub.release_request()
