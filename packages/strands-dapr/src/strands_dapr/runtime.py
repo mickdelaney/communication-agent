@@ -124,7 +124,7 @@ def _run_turn(
     _: WorkflowActivityContext,
     request: dict[str, Any],
     hooks_factory: Callable[[], Sequence[Any]],
-    tools_factory: Callable[[], Sequence[Any]],
+    tools_factory: Callable[[str, Any], Sequence[Any]],
     system_prompt: str,
 ) -> dict[str, str]:
     """Run one Strands invocation; workflow history carries only S3 object keys."""
@@ -140,11 +140,12 @@ def _run_turn(
     from strands.session import SnapshotSessionManager
     from strands.storage.s3_storage import S3Storage
     from strands.tools.executors import SequentialToolExecutor
+    from strands.tools.mcp import MCPClient
 
     endpoint = os.getenv('AGENT_S3_ENDPOINT', 'http://rustfs-svc.communication-agent:9000')
     boto_session = _boto_session()
     hooks = list(hooks_factory())
-    tools = list(tools_factory())
+    mcp_client = MCPClient(url=os.getenv('API_MCP_URL', 'http://api:8000/mcp'))
     session_manager = SnapshotSessionManager(
         str(turn['session_id']),
         storage=S3Storage(
@@ -161,15 +162,16 @@ def _run_turn(
         },
         model_id=os.getenv('OPENROUTER_MODEL_ID', 'openai/gpt-4o-mini'),
     )
-    agent = Agent(
-        model=model,
-        system_prompt=system_prompt,
-        hooks=hooks,
-        tools=tools,
-        session_manager=session_manager,
-        tool_executor=SequentialToolExecutor(),
-    )
-    result = agent(str(turn['task']))
+    with mcp_client:
+        agent = Agent(
+            model=model,
+            system_prompt=system_prompt,
+            hooks=hooks,
+            tools=list(tools_factory(str(turn['task_run_id']), mcp_client)),
+            session_manager=session_manager,
+            tool_executor=SequentialToolExecutor(),
+        )
+        result = agent(str(turn['task']))
     content = result.message.get('content', [])
     reply = ''.join(str(block.get('text', '')) for block in content if isinstance(block, dict))
     tool_calls = [call for hook in hooks for call in getattr(hook, 'tool_calls', [])]
@@ -177,6 +179,7 @@ def _run_turn(
         'result': reply,
         'tool_calls': tool_calls,
         'session_id': str(turn['session_id']),
+        'task_run_id': str(turn['task_run_id']),
     }
     result_key = str(request['result_key'])
     s3.put_object(
@@ -342,13 +345,13 @@ class DaprStrandsRuntime:
         self,
         *,
         hooks_factory: Callable[[], Sequence[Any]] | None = None,
-        tools_factory: Callable[[], Sequence[Any]] | None = None,
+        tools_factory: Callable[[str, Any], Sequence[Any]] | None = None,
         system_prompt: str | None = None,
     ) -> None:
         self._runtime: WorkflowRuntime | None = None
         self._client: DaprWorkflowClient | None = None
         self._hooks_factory = hooks_factory or tuple
-        self._tools_factory = tools_factory or tuple
+        self._tools_factory = tools_factory or (lambda _task_run_id, _mcp_client: ())
         self._system_prompt = system_prompt or (
             'You are a helpful assistant. Use the available tools when the user asks '
             'you to read or change support tickets.'
@@ -378,16 +381,20 @@ class DaprStrandsRuntime:
             self._runtime.shutdown()
             self._runtime = None
 
-    def start_turn(self, *, task: str, session_id: str) -> dict[str, str]:
+    def start_turn(self, *, task: str, session_id: str, task_run_id: str) -> dict[str, str]:
         client = self._require_client()
-        workflow_id = str(uuid.uuid4())
+        # Keep the workflow and application task-run identities aligned. This
+        # makes status and audit records directly correlatable without a map.
+        workflow_id = task_run_id
         request_key = f'agent-turns/{workflow_id}/request.json'
         result_key = f'agent-turns/{workflow_id}/result.json'
         s3, bucket = _s3()
         s3.put_object(
             Bucket=bucket,
             Key=request_key,
-            Body=json.dumps({'task': task, 'session_id': session_id}).encode(),
+            Body=json.dumps(
+                {'task': task, 'session_id': session_id, 'task_run_id': task_run_id}
+            ).encode(),
             ContentType='application/json',
         )
         client.schedule_new_workflow(
@@ -405,7 +412,11 @@ class DaprStrandsRuntime:
 
         raw_status = str(state.runtime_status).lower().rsplit('.', maxsplit=1)[-1]
         status = 'running' if raw_status in {'running', 'pending', 'scheduled'} else raw_status
-        response: dict[str, Any] = {'workflowId': workflow_id, 'status': status}
+        response: dict[str, Any] = {
+            'workflowId': workflow_id,
+            'taskRunId': workflow_id,
+            'status': status,
+        }
         if status == 'completed' and state.serialized_output:
             output = state.serialized_output
             output = json.loads(output) if isinstance(output, str) else output
@@ -416,6 +427,7 @@ class DaprStrandsRuntime:
                 response['reply'] = result.get('result', '')
                 response['toolCalls'] = result.get('tool_calls', [])
                 response['sessionId'] = result.get('session_id', '')
+                response['taskRunId'] = result.get('task_run_id', '')
         elif status == 'failed':
             failure = state.failure_details
             logger.error(

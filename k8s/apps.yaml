@@ -110,6 +110,25 @@ spec:
               value: http://aspire-dashboard.communication-agent.svc.cluster.local:4317
             - name: OTEL_EXPORTER_OTLP_INSECURE
               value: "true"
+            - name: POSTGRES_HOST
+              value: postgres.communication-agent
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: POSTGRES_DB
           ports:
             - name: http
               containerPort: 8002
