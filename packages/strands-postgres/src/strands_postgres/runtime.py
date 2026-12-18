@@ -26,9 +26,11 @@ from .store import AgentProcessStore
 
 logger = logging.getLogger(__name__)
 
+
 class _QueueMessage(Protocol):
     payload: Any
     msg_id: Any
+
 
 class AgentProcessRuntime:
     """Persist, schedule, recover, and inspect process streams for agent handlers."""
@@ -128,6 +130,7 @@ class AgentProcessRuntime:
 
     def rebuild_projection(self, process_id: uuid.UUID) -> dict[str, Any]:
         """Rebuild the stream head from its latest event snapshot."""
+
         def enqueue_if_pending(session: Session, process: AgentProcess) -> None:
             if self._dispatch_backend == 'pgque' and process.status == ProcessStatus.PENDING.value:
                 self._send_ready(session, process.id)
@@ -521,9 +524,7 @@ class AgentProcessRuntime:
                 if self._dispatch_backend == 'pgque'
                 else None
             )
-            self._store.commit_transition(
-                process_id, lease_token, transition, on_continue=enqueue
-            )
+            self._store.commit_transition(process_id, lease_token, transition, on_continue=enqueue)
         except Exception as exc:
             self._record_failure(process_id, lease_token, exc)
         finally:

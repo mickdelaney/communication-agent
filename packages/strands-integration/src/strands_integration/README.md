@@ -28,7 +28,7 @@ session manager or restore the matching message history before resuming:
 ```python
 from strands_integration import advance
 
-state = advance(agent, state, initial_prompt="Research this company")
+state = advance(agent, state, initial_prompt='Research this company')
 ```
 
 On the first call, `advance` sends `initial_prompt`. If `state` contains a

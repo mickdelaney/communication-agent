@@ -274,9 +274,7 @@ class AgentProcessStore:
             process = session.get(AgentProcess, process_id, with_for_update=True)
             if process is None or process.lease_token != lease_token:
                 return False
-            process.lease_expires_at = datetime.now(timezone.utc) + timedelta(
-                seconds=lease_seconds
-            )
+            process.lease_expires_at = datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
             return True
 
     def record_failure(
@@ -368,9 +366,7 @@ class AgentProcessStore:
         if key is None:
             return None
         with self.sessions() as session:
-            return session.scalar(
-                select(AgentProcess).where(AgentProcess.idempotency_key == key)
-            )
+            return session.scalar(select(AgentProcess).where(AgentProcess.idempotency_key == key))
 
     @staticmethod
     def _existing_result(process: AgentProcess, request_hash: str) -> dict[str, str]:
