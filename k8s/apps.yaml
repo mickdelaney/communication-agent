@@ -83,6 +83,12 @@ spec:
           image: communication-agent/agent:dev
           imagePullPolicy: IfNotPresent
           env:
+            - name: PROCESS_MANAGER_DISPATCH
+              value: pgque
+            - name: AGENT_PROCESS_WORKERS
+              value: "4"
+            - name: AGENT_PROCESS_PARTITIONS
+              value: "16"
             - name: OPENROUTER_API_KEY
               valueFrom:
                 secretKeyRef:

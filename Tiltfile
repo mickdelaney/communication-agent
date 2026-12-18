@@ -48,7 +48,7 @@ docker_build(
     },
     live_update=[
         sync('packages/api/src', '/app/packages/api/src'),
-        sync('packages/agent-runtime/src', '/app/packages/agent-runtime/src'),
+        sync('packages/strands-integration/src', '/app/packages/strands-integration/src'),
         sync('packages/strands-dapr/src', '/app/packages/strands-dapr/src'),
         sync('packages/strands-governance/src', '/app/packages/strands-governance/src'),
         sync('packages/strands-postgres/src', '/app/packages/strands-postgres/src'),
@@ -102,6 +102,14 @@ k8s_resource(
     ],
 )
 
+local_resource(
+    'pgque-schema',
+    cmd='./scripts/install-pgque.sh',
+    deps=['scripts/install-pgque.sh', 'third_party/pgque-v0.3.0-rc.2/pgque.sql'],
+    resource_deps=['postgres'],
+    allow_parallel=False,
+)
+
 k8s_resource(
     'aspire-dashboard',
     port_forwards=[
@@ -111,7 +119,7 @@ k8s_resource(
 
 k8s_resource(
     'agent',
-    resource_deps=['aspire-dashboard', 'rustfs'],
+    resource_deps=['aspire-dashboard', 'rustfs', 'pgque-schema'],
     port_forwards=[
         port_forward(8002, 8002, name='Agent app'),
         port_forward(5680, 5680, name='PyCharm debugger'),

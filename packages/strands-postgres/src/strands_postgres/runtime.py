@@ -8,52 +8,27 @@ use idempotency keys for side effects.
 
 import json
 import logging
+import math
 import threading
 import uuid
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from hashlib import sha256
-from typing import Any
+from time import monotonic
+from typing import Any, Protocol, cast
 
-from sqlalchemy import Engine, and_, desc, or_, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from psycopg import Connection
+from sqlalchemy import Engine, and_, or_, select
+from sqlalchemy.orm import Session
 
-from .models import AgentProcess, AgentProcessEvent, Base, ProcessStatus
+from .contracts import AgentHandler, AgentProcessContext
+from .models import AgentProcess, ProcessStatus
+from .store import AgentProcessStore
 
 logger = logging.getLogger(__name__)
 
-AgentHandler = Callable[['AgentProcessContext'], 'AgentTransition']
-
-
-@dataclass(frozen=True)
-class AgentProcessContext:
-    process_id: uuid.UUID
-    agent_name: str
-    session_id: str
-    state: dict[str, Any]
-    metadata: dict[str, Any]
-    attempt: int
-
-
-@dataclass(frozen=True)
-class AgentTransition:
-    """One state-machine transition produced by an agent handler."""
-
-    event_type: str
-    protojson: dict[str, Any]
-    state: dict[str, Any]
-    complete: bool = False
-
-
-class AgentProcessNotFoundError(LookupError):
-    """Raised when the requested process stream does not exist."""
-
-
-class DuplicateProcessError(RuntimeError):
-    """Raised when an idempotency key already belongs to a different process."""
-
+class _QueueMessage(Protocol):
+    payload: Any
+    msg_id: Any
 
 class AgentProcessRuntime:
     """Persist, schedule, recover, and inspect process streams for agent handlers."""
@@ -67,15 +42,29 @@ class AgentProcessRuntime:
         poll_interval_seconds: float = 0.5,
         lease_seconds: int = 60,
         max_attempts: int = 5,
+        dispatch_backend: str = 'poll',
+        partition_count: int = 16,
     ) -> None:
         if worker_count < 1:
             raise ValueError('worker_count must be at least 1')
-        self._sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        if dispatch_backend not in {'poll', 'pgque'}:
+            raise ValueError("dispatch_backend must be 'poll' or 'pgque'")
+        if not 1 <= partition_count <= 256:
+            raise ValueError('partition_count must be between 1 and 256')
+        self._store = AgentProcessStore(engine)
+        self._sessions = self._store.sessions
         self._agents = dict(agents)
         self._worker_count = worker_count
         self._poll_interval = poll_interval_seconds
         self._lease_seconds = lease_seconds
         self._max_attempts = max_attempts
+        self._dispatch_backend = dispatch_backend
+        self._partition_count = partition_count
+        self._queue_name = 'agent_process_work'
+        self._consumer_name = 'agent_process_partitioned_v03'
+        self._instance_id = uuid.uuid4().hex
+        self._last_retry_maintenance = 0.0
+        self._last_rotation_maintenance = 0.0
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -84,10 +73,18 @@ class AgentProcessRuntime:
         return bool(self._threads)
 
     def start(self) -> None:
-        Base.metadata.create_all(self._sessions.kw['bind'])
+        self._store.initialize()
+        if self._dispatch_backend == 'pgque':
+            self._require_pgque()
+            self._initialize_pgque()
         self._stop.clear()
         self._threads = [
-            threading.Thread(target=self._worker, name=f'agent-process-worker-{i}', daemon=True)
+            threading.Thread(
+                target=self._worker,
+                args=(i,),
+                name=f'agent-process-worker-{i}',
+                daemon=True,
+            )
             for i in range(self._worker_count)
         ]
         for thread in self._threads:
@@ -113,151 +110,44 @@ class AgentProcessRuntime:
     ) -> dict[str, str]:
         if agent_name not in self._agents:
             raise KeyError(f'Unknown agent: {agent_name}')
-        event_metadata = metadata or {}
-        request_hash = sha256(
-            json.dumps(
-                {
-                    'agent_name': agent_name,
-                    'session_id': session_id,
-                    'initial_state': initial_state,
-                    'metadata': event_metadata,
-                },
-                sort_keys=True,
-                separators=(',', ':'),
-            ).encode()
-        ).hexdigest()
-        if idempotency_key:
-            with self._sessions() as session:
-                existing = session.scalar(
-                    select(AgentProcess).where(AgentProcess.idempotency_key == idempotency_key)
-                )
-                if existing is not None:
-                    if existing.request_hash != request_hash:
-                        raise DuplicateProcessError(
-                            'Idempotency key was already used for a different process request'
-                        )
-                    return {'processId': str(existing.id), 'status': existing.status}
-        process_id = uuid.uuid4()
-        process = AgentProcess(
-            id=process_id,
+        on_created = self._send_ready if self._dispatch_backend == 'pgque' else None
+        return self._store.create(
             agent_name=agent_name,
             session_id=session_id,
-            status=ProcessStatus.PENDING.value,
-            version=0,
-            current_state=initial_state,
-            metadata_json=event_metadata,
+            initial_state=initial_state,
+            metadata=metadata,
             idempotency_key=idempotency_key,
-            request_hash=request_hash,
-            available_at=datetime.now(timezone.utc),
+            on_created=on_created,
         )
-        try:
-            with self._sessions.begin() as session:
-                session.add(process)
-                self._append_event(
-                    session,
-                    process,
-                    'AgentProcessSubmitted',
-                    {'initialState': initial_state},
-                )
-        except IntegrityError as exc:
-            if not idempotency_key:
-                raise
-            with self._sessions() as session:
-                existing = session.scalar(
-                    select(AgentProcess).where(AgentProcess.idempotency_key == idempotency_key)
-                )
-                if existing is None:
-                    raise exc
-                if existing.request_hash != request_hash:
-                    raise DuplicateProcessError(
-                        'Idempotency key was already used for a different process request'
-                    ) from exc
-                return {'processId': str(existing.id), 'status': existing.status}
-        return {'processId': str(process_id), 'status': ProcessStatus.PENDING.value}
 
     def get(self, process_id: uuid.UUID) -> dict[str, Any]:
-        with self._sessions() as session:
-            process = session.get(AgentProcess, process_id)
-            if process is None:
-                raise AgentProcessNotFoundError(str(process_id))
-            return self._serialize(process)
+        return self._store.get(process_id)
 
     def events(self, process_id: uuid.UUID) -> list[dict[str, Any]]:
-        with self._sessions() as session:
-            process = session.get(AgentProcess, process_id)
-            if process is None:
-                raise AgentProcessNotFoundError(str(process_id))
-            return [
-                {
-                    'sequence': event.sequence,
-                    'type': event.event_type,
-                    'schemaVersion': event.schema_version,
-                    'protojson': event.protojson,
-                    'recordedAt': event.recorded_at.isoformat() if event.recorded_at else None,
-                }
-                for event in process.events
-            ]
+        return self._store.events(process_id)
 
     def rebuild_projection(self, process_id: uuid.UUID) -> dict[str, Any]:
-        """Rebuild a stream row from its latest committed event snapshot."""
-        with self._sessions.begin() as session:
-            process = session.get(AgentProcess, process_id, with_for_update=True)
-            if process is None:
-                raise AgentProcessNotFoundError(str(process_id))
-            latest = session.scalar(
-                select(AgentProcessEvent)
-                .where(AgentProcessEvent.process_id == process_id)
-                .order_by(desc(AgentProcessEvent.sequence))
-                .limit(1)
-            )
-            if latest is None or not isinstance(latest.protojson, dict):
-                raise ValueError(f'Process {process_id} has no reconstructable event snapshot')
-            snapshot = latest.protojson
-            process.agent_name = str(snapshot['agentName'])
-            process.session_id = str(snapshot['sessionId'])
-            snapshot_status = str(snapshot['status'])
-            process.status = (
-                ProcessStatus.PENDING.value
-                if snapshot_status == ProcessStatus.RUNNING.value
-                else snapshot_status
-            )
-            process.version = int(snapshot['version'])
-            process.current_state = dict(snapshot['state'])
-            process.metadata_json = dict(snapshot['metadata'])
-            process.attempt = int(snapshot['attempt'])
-            process.idempotency_key = snapshot.get('idempotencyKey')
-            process.request_hash = str(snapshot['requestHash'])
-            process.available_at = (
-                datetime.now(timezone.utc)
-                if snapshot_status == ProcessStatus.RUNNING.value
-                else datetime.fromisoformat(snapshot['availableAt'])
-            )
-            process.lease_token = None
-            process.lease_expires_at = None
-            process.last_error = snapshot.get('lastError')
-            session.flush()
-            return self._serialize(process)
+        """Rebuild the stream head from its latest event snapshot."""
+        def enqueue_if_pending(session: Session, process: AgentProcess) -> None:
+            if self._dispatch_backend == 'pgque' and process.status == ProcessStatus.PENDING.value:
+                self._send_ready(session, process.id)
 
-    @staticmethod
-    def _serialize(process: AgentProcess) -> dict[str, Any]:
-        return {
-            'processId': str(process.id),
-            'agentName': process.agent_name,
-            'sessionId': process.session_id,
-            'status': process.status,
-            'version': process.version,
-            'state': process.current_state,
-            'metadata': process.metadata_json,
-            'attempt': process.attempt,
-            'lastError': process.last_error,
-            'createdAt': process.created_at.isoformat() if process.created_at else None,
-            'updatedAt': process.updated_at.isoformat() if process.updated_at else None,
-        }
+        callback = enqueue_if_pending if self._dispatch_backend == 'pgque' else None
+        return self._store.rebuild_projection(process_id, on_rebuilt=callback)
 
-    def _worker(self) -> None:
+    def _worker(self, worker_index: int) -> None:
+        worker_id = f'{self._instance_id}-{worker_index}'
+        first_slot = worker_index % self._partition_count
         while not self._stop.is_set():
             try:
-                claimed = self._claim()
+                if self._dispatch_backend == 'pgque':
+                    self._tick_pgque()
+                    self._maintain_pgque()
+                    self._schedule_expired_leases()
+                    claimed = self._claim_from_pgque(worker_id, first_slot)
+                    first_slot = (first_slot + 1) % self._partition_count
+                else:
+                    claimed = self._claim()
                 if claimed is None:
                     self._stop.wait(self._poll_interval)
                     continue
@@ -341,6 +231,275 @@ class AgentProcessRuntime:
             )
             return process.id, token, context
 
+    def _initialize_pgque(self) -> None:
+        """Create PgQue's partitioned consumer and republish outstanding work."""
+        with self._sessions.begin() as session:
+            connection = cast(Connection, session.connection().connection.driver_connection)
+            connection.execute('select pgque.create_queue(%s)', (self._queue_name,))
+            connection.execute(
+                "select pgque.set_queue_config(%s, 'ticker_max_count', '1')",
+                (self._queue_name,),
+            )
+            connection.execute(
+                'select pgque.subscribe_partitioned(%s, %s, %s)',
+                (self._queue_name, self._consumer_name, self._partition_count),
+            )
+            # A fresh partitioned cursor starts at the current tick. Recreate
+            # wakeups from the process table so a queue upgrade cannot strand
+            # processes that were pending on the old consumer cursor.
+            pending = session.scalars(
+                select(AgentProcess).where(AgentProcess.status == ProcessStatus.PENDING.value)
+            )
+            for process in pending:
+                self._send_ready(session, process.id)
+
+    def _tick_pgque(self) -> None:
+        """Drive PgQue's required ticker from the worker for this local experiment."""
+        from pgque import PgqueClient
+
+        with self._sessions.begin() as session:
+            connection = cast(Connection, session.connection().connection.driver_connection)
+            PgqueClient(connection).ticker(self._queue_name)
+
+    def _maintain_pgque(self) -> None:
+        """Run PgQue retry and rotation maintenance without pg_cron."""
+        now = monotonic()
+        if now - self._last_retry_maintenance >= 1:
+            with self._sessions.begin() as session:
+                session.connection().exec_driver_sql('select pgque.maint_retry_events()')
+            self._last_retry_maintenance = now
+        if now - self._last_rotation_maintenance >= 10:
+            with self._sessions.begin() as session:
+                session.connection().exec_driver_sql('select pgque.maint()')
+            # PgQue requires rotation step 2 to run in its own transaction.
+            with self._sessions.begin() as session:
+                session.connection().exec_driver_sql('select pgque.maint_rotate_tables_step2()')
+            self._last_rotation_maintenance = now
+
+    def _schedule_expired_leases(self) -> None:
+        """Publish a deduplicated wakeup when a claimed worker's lease expires."""
+        now = datetime.now(timezone.utc)
+        with self._sessions.begin() as session:
+            processes = session.scalars(
+                select(AgentProcess)
+                .where(
+                    AgentProcess.status == ProcessStatus.RUNNING.value,
+                    AgentProcess.lease_expires_at < now,
+                    AgentProcess.recovery_wakeup_pending.is_(False),
+                )
+                .with_for_update(skip_locked=True)
+            )
+            connection = cast(Connection, session.connection().connection.driver_connection)
+            for process in processes:
+                lease_token = process.lease_token
+                lease_expires_at = process.lease_expires_at
+                if lease_token is None or lease_expires_at is None:
+                    continue
+                connection.execute(
+                    'select pgque.send(%s, %s, %s::jsonb, %s)',
+                    (
+                        self._queue_name,
+                        'agent.process.ready',
+                        json.dumps({'processId': str(process.id)}),
+                        str(process.id),
+                    ),
+                )
+                # Record the outstanding wakeup so the lease scan does not
+                # flood PgQue while a message waits for its next tick.
+                process.recovery_wakeup_pending = True
+                self._append_event(
+                    session,
+                    process,
+                    'AgentProcessRecoveryWakeupScheduled',
+                    {'leaseExpiresAt': lease_expires_at.isoformat()},
+                )
+
+    def _claim_from_pgque(
+        self, worker_id: str, first_slot: int
+    ) -> tuple[uuid.UUID, uuid.UUID, AgentProcessContext] | None:
+        """Claim one process from a leased PgQue partition and ack its wakeup.
+
+        The slot lease is held only while dispatch is committed. It is released
+        before the Strands handler runs, so a slow LLM call cannot block other
+        process IDs that hash to the same slot. The process row lease serializes
+        steps for one process; PgQue messages are wakeups, not workflow history.
+        """
+        from pgque import PgqueClient
+
+        now = datetime.now(timezone.utc)
+        for slot_offset in range(self._partition_count):
+            slot = (first_slot + slot_offset) % self._partition_count
+            claimed: tuple[uuid.UUID, uuid.UUID, AgentProcessContext] | None = None
+            with self._sessions.begin() as session:
+                connection = cast(Connection, session.connection().connection.driver_connection)
+                lease_result = connection.execute(
+                    'select pgque.claim_slot(%s, %s, %s, %s, %s::interval)',
+                    (
+                        self._queue_name,
+                        self._consumer_name,
+                        slot,
+                        worker_id,
+                        f'{max(30, self._lease_seconds)} seconds',
+                    ),
+                ).fetchone()
+                if lease_result is None:
+                    continue
+                lease_epoch = lease_result[0]
+                if lease_epoch is None:
+                    continue
+
+                client = PgqueClient(connection)
+                page = client.receive_page_partitioned(
+                    self._queue_name,
+                    self._consumer_name,
+                    slot,
+                    self._partition_count,
+                    worker_id,
+                    page_size=256,
+                )
+                if page.page_token is None:
+                    connection.execute(
+                        'select pgque.release_slot(%s, %s, %s, %s)',
+                        (self._queue_name, self._consumer_name, slot, worker_id),
+                    )
+                    continue
+
+                while True:
+                    page_token = page.page_token
+                    if page_token is None:
+                        raise RuntimeError('PgQue returned a page without its checkpoint token')
+                    failures: list[dict[str, Any]] = []
+                    for message in page.messages:
+                        try:
+                            process_id = self._message_process_id(message)
+                        except TypeError, ValueError:
+                            failures.append(
+                                {
+                                    'msg_id': str(message.msg_id),
+                                    'retry_after_seconds': 60,
+                                    'reason': 'invalid process id in queue message',
+                                }
+                            )
+                            continue
+
+                        process = session.scalar(
+                            select(AgentProcess)
+                            .where(AgentProcess.id == process_id)
+                            .with_for_update()
+                        )
+                        if process is None or process.status in {
+                            ProcessStatus.COMPLETED.value,
+                            ProcessStatus.FAILED.value,
+                        }:
+                            continue
+
+                        is_expired = (
+                            process.status == ProcessStatus.RUNNING.value
+                            and process.lease_expires_at is not None
+                            and process.lease_expires_at < now
+                        )
+                        if process.status == ProcessStatus.RUNNING.value and not is_expired:
+                            retry_after = (
+                                max(
+                                    1,
+                                    math.ceil((process.lease_expires_at - now).total_seconds()),
+                                )
+                                if process.lease_expires_at is not None
+                                else 1
+                            )
+                            failures.append(
+                                {
+                                    'msg_id': str(message.msg_id),
+                                    'retry_after_seconds': retry_after,
+                                    'reason': 'process lease has not expired',
+                                }
+                            )
+                            continue
+
+                        if (
+                            process.status == ProcessStatus.PENDING.value
+                            and process.available_at > now
+                        ):
+                            failures.append(
+                                {
+                                    'msg_id': str(message.msg_id),
+                                    'retry_after_seconds': max(
+                                        1, math.ceil((process.available_at - now).total_seconds())
+                                    ),
+                                    'reason': 'process backoff has not elapsed',
+                                }
+                            )
+                            continue
+
+                        if claimed is None:
+                            claimed = self._claim_process(session, process, now)
+                        else:
+                            # Keep the other ready process wakeups durable, but
+                            # do not hold a PgQue page while running an LLM call.
+                            self._send_ready(session, process.id)
+
+                    client.ack_page(page_token, worker_id, failures)
+                    if page.is_last:
+                        break
+                    page = client.receive_page_partitioned(
+                        self._queue_name,
+                        self._consumer_name,
+                        slot,
+                        self._partition_count,
+                        worker_id,
+                        page_size=256,
+                    )
+
+                connection.execute(
+                    'select pgque.release_slot(%s, %s, %s, %s)',
+                    (self._queue_name, self._consumer_name, slot, worker_id),
+                )
+            if claimed is not None:
+                return claimed
+        return None
+
+    @staticmethod
+    def _require_pgque() -> None:
+        try:
+            import pgque  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "PgQue dispatch requires the 'pgque' extra: install strands-postgres[pgque]"
+            ) from exc
+
+    @staticmethod
+    def _message_process_id(message: _QueueMessage) -> uuid.UUID:
+        payload = message.payload
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict) or not isinstance(payload.get('processId'), str):
+            raise ValueError(f'Invalid PgQue process message {message.msg_id}')
+        return uuid.UUID(payload['processId'])
+
+    def _claim_process(
+        self, session: Session, process: AgentProcess, now: datetime
+    ) -> tuple[uuid.UUID, uuid.UUID, AgentProcessContext] | None:
+        return self._store.claim_process(
+            session,
+            process,
+            now=now,
+            registered_agents=set(self._agents),
+            lease_seconds=self._lease_seconds,
+            max_attempts=self._max_attempts,
+        )
+
+    def _send_ready(self, session: Session, process_id: uuid.UUID) -> None:
+        connection = cast(Connection, session.connection().connection.driver_connection)
+        connection.execute(
+            'select pgque.send(%s, %s, %s::jsonb, %s)',
+            (
+                self._queue_name,
+                'agent.process.ready',
+                json.dumps({'processId': str(process_id)}),
+                str(process_id),
+            ),
+        )
+
     def _execute(
         self,
         process_id: uuid.UUID,
@@ -357,31 +516,14 @@ class AgentProcessRuntime:
         heartbeat.start()
         try:
             transition = self._agents[context.agent_name](context)
-            if not transition.event_type or not isinstance(transition.protojson, dict):
-                raise ValueError('Agent transitions require an event type and protojson object')
-            with self._sessions.begin() as session:
-                process = session.get(AgentProcess, process_id, with_for_update=True)
-                if process is None or process.lease_token != lease_token:
-                    return
-                process.current_state = transition.state
-                process.status = (
-                    ProcessStatus.COMPLETED.value
-                    if transition.complete
-                    else ProcessStatus.PENDING.value
-                )
-                handler_attempt = process.attempt
-                if not transition.complete:
-                    process.attempt = 0
-                process.available_at = datetime.now(timezone.utc)
-                process.lease_token = None
-                process.lease_expires_at = None
-                process.last_error = None
-                self._append_event(
-                    session,
-                    process,
-                    transition.event_type,
-                    {**transition.protojson, 'handlerAttempt': handler_attempt},
-                )
+            enqueue = (
+                (lambda session, process: self._send_ready(session, process.id))
+                if self._dispatch_backend == 'pgque'
+                else None
+            )
+            self._store.commit_transition(
+                process_id, lease_token, transition, on_continue=enqueue
+            )
         except Exception as exc:
             self._record_failure(process_id, lease_token, exc)
         finally:
@@ -393,41 +535,24 @@ class AgentProcessRuntime:
     ) -> None:
         interval = max(1, self._lease_seconds // 3)
         while not stop.wait(interval):
-            with self._sessions.begin() as session:
-                process = session.get(AgentProcess, process_id, with_for_update=True)
-                if process is None or process.lease_token != lease_token:
-                    return
-                process.lease_expires_at = datetime.now(timezone.utc) + timedelta(
-                    seconds=self._lease_seconds
-                )
+            if not self._store.renew_lease(process_id, lease_token, self._lease_seconds):
+                return
 
     def _record_failure(
         self, process_id: uuid.UUID, lease_token: uuid.UUID, error: Exception
     ) -> None:
-        message = f'{type(error).__name__}: {error}'[:4000]
-        with self._sessions.begin() as session:
-            process = session.get(AgentProcess, process_id, with_for_update=True)
-            if process is None or process.lease_token != lease_token:
-                return
-            failed = process.attempt >= self._max_attempts
-            process.status = ProcessStatus.FAILED.value if failed else ProcessStatus.PENDING.value
-            process.last_error = message
-            process.lease_token = None
-            process.lease_expires_at = None
-            delay = min(2 ** max(process.attempt - 1, 0), 60)
-            process.available_at = datetime.now(timezone.utc) + timedelta(
-                seconds=0 if failed else delay
-            )
-            self._append_event(
-                session,
-                process,
-                'AgentProcessFailed' if failed else 'AgentProcessAttemptFailed',
-                {
-                    'attempt': process.attempt,
-                    'error': message,
-                    'retryInSeconds': 0 if failed else delay,
-                },
-            )
+        enqueue = (
+            (lambda session, process: self._send_ready(session, process.id))
+            if self._dispatch_backend == 'pgque'
+            else None
+        )
+        self._store.record_failure(
+            process_id,
+            lease_token,
+            error,
+            max_attempts=self._max_attempts,
+            on_retry=enqueue,
+        )
 
     def _append_event(
         self,
@@ -436,30 +561,4 @@ class AgentProcessRuntime:
         event_type: str,
         protojson: dict[str, Any],
     ) -> None:
-        process.version += 1
-        session.add(
-            AgentProcessEvent(
-                process_id=process.id,
-                sequence=process.version,
-                event_type=event_type,
-                schema_version=1,
-                # Store a full process snapshot alongside event-specific data. The
-                # latest event is enough to rebuild the stream head after a damaged
-                # projection; earlier events remain the audit/replay history.
-                protojson={
-                    'processId': str(process.id),
-                    'agentName': process.agent_name,
-                    'sessionId': process.session_id,
-                    'status': process.status,
-                    'version': process.version,
-                    'attempt': process.attempt,
-                    'state': process.current_state,
-                    'metadata': process.metadata_json,
-                    'idempotencyKey': process.idempotency_key,
-                    'requestHash': process.request_hash,
-                    'availableAt': process.available_at.isoformat(),
-                    'lastError': process.last_error,
-                    'data': protojson,
-                },
-            )
-        )
+        self._store.append_event(session, process, event_type, protojson)

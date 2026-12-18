@@ -23,6 +23,7 @@ runtime = AgentProcessRuntime(
     poll_interval_seconds=0.1,
     lease_seconds=int(os.getenv('AGENT_PROCESS_LEASE_SECONDS', '15')),
     max_attempts=4,
+    dispatch_backend=os.getenv('PROCESS_MANAGER_DISPATCH', 'poll'),
 )
 runtime.start()
 print('PG_AGENT_WORKER_READY', flush=True)
