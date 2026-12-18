@@ -1,7 +1,7 @@
 [project]
-name = "agent-runtime"
+name = "strands-integration"
 version = "0.1.0"
-description = "Shared Strands checkpoint and session archive helpers"
+description = "Reusable Strands helpers, hooks, checkpoint, and session archive support"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "strands-agents[openai]==1.64.0",

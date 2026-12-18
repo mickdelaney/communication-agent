@@ -8,7 +8,7 @@ dependencies = [
     "botocore>=1.29.0,<2.0.0",
     "dapr[grpc,workflow]>=1.19.0",
     "strands-agents[openai]==1.64.0",
-    "agent-runtime",
+    "strands-integration",
 ]
 
 [build-system]
@@ -16,4 +16,4 @@ requires = ["uv_build>=0.12.24,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.sources]
-agent-runtime = { workspace = true }
+strands-integration = { workspace = true }

@@ -9,7 +9,7 @@ from strands import Agent
 from strands.session.file_session_manager import FileSessionManager
 from strands.session.s3_session_manager import S3SessionManager
 
-from .content_digest import content_digest
+from .json_fingerprint import json_sha256
 
 
 class SessionArchive:
@@ -42,7 +42,7 @@ class SessionArchive:
             'checkpoint': checkpoint,
         }
         agent.state.set('durable_boundary', boundary)
-        key = f'{task_run_id}/{sequence}/{content_digest(agent.messages)}-{uuid4().hex}'
+        key = f'{task_run_id}/{sequence}/{json_sha256(agent.messages)}-{uuid4().hex}'
         manager = self._manager(session_id, key)
         manager.initialize(agent)
         manager.sync_agent(agent)

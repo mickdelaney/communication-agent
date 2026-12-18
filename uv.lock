@@ -4,27 +4,16 @@ requires-python = "==3.14.*"
 
 [manifest]
 members = [
-    "agent-runtime",
     "api",
     "communication-agent",
     "domain",
     "service-telemetry",
     "strands-dapr",
     "strands-governance",
+    "strands-integration",
     "strands-postgres",
     "workflow",
 ]
-
-[[package]]
-name = "agent-runtime"
-version = "0.1.0"
-source = { editable = "packages/agent-runtime" }
-dependencies = [
-    { name = "strands-agents", extra = ["openai"] },
-]
-
-[package.metadata]
-requires-dist = [{ name = "strands-agents", extras = ["openai"], specifier = "==1.64.0" }]
 
 [[package]]
 name = "agentltl"
@@ -151,7 +140,6 @@ name = "api"
 version = "0.1.0"
 source = { editable = "packages/api" }
 dependencies = [
-    { name = "agent-runtime" },
     { name = "domain" },
     { name = "fastapi" },
     { name = "mcp" },
@@ -160,14 +148,14 @@ dependencies = [
     { name = "service-telemetry" },
     { name = "strands-dapr" },
     { name = "strands-governance" },
-    { name = "strands-postgres" },
+    { name = "strands-integration" },
+    { name = "strands-postgres", extra = ["pgque"] },
     { name = "uuid" },
     { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-runtime", editable = "packages/agent-runtime" },
     { name = "domain", editable = "packages/domain" },
     { name = "fastapi", specifier = ">=0.165.2" },
     { name = "mcp", specifier = "==1.30.0" },
@@ -176,7 +164,8 @@ requires-dist = [
     { name = "service-telemetry", editable = "packages/telemetry" },
     { name = "strands-dapr", editable = "packages/strands-dapr" },
     { name = "strands-governance", editable = "packages/strands-governance" },
-    { name = "strands-postgres", editable = "packages/strands-postgres" },
+    { name = "strands-integration", editable = "packages/strands-integration" },
+    { name = "strands-postgres", extras = ["pgque"], editable = "packages/strands-postgres" },
     { name = "uuid", specifier = ">=1.30" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]
@@ -1150,6 +1139,18 @@ wheels = [
 ]
 
 [[package]]
+name = "pgque-py"
+version = "0.3.0rc2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "psycopg", extra = ["binary"] },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/96/fe/2ba43876219e6bb61c6448688a3dd6b8489b36a188b6a817acd4f1b4a8c4/pgque_py-0.3.0rc2.tar.gz", hash = "sha256:e659fe203e928142afcf2f28254ecfcc5be7c1e6053a1da6eb6238a3353f195a", size = 46733, upload-time = "2026-11-21T17:03:57.406Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/71/23/7904871ba6e3fd13c0ed8e3ff3ffeee0d029a317e21d328c15afa1172dbe/pgque_py-0.3.0rc2-py3-none-any.whl", hash = "sha256:bc382f4239da51a0fc0b363d347a788f51dd0997417bf94864832161f118c9a1", size = 23749, upload-time = "2026-11-21T17:03:56.077Z" },
+]
+
+[[package]]
 name = "pluggy"
 version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1677,20 +1678,20 @@ name = "strands-dapr"
 version = "0.1.0"
 source = { editable = "packages/strands-dapr" }
 dependencies = [
-    { name = "agent-runtime" },
     { name = "boto3" },
     { name = "botocore" },
     { name = "dapr", extra = ["grpc"] },
     { name = "strands-agents", extra = ["openai"] },
+    { name = "strands-integration" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-runtime", editable = "packages/agent-runtime" },
     { name = "boto3", specifier = ">=1.26.0,<2.0.0" },
     { name = "botocore", specifier = ">=1.29.0,<2.0.0" },
     { name = "dapr", extras = ["grpc", "workflow"], specifier = ">=1.19.0" },
     { name = "strands-agents", extras = ["openai"], specifier = "==1.64.0" },
+    { name = "strands-integration", editable = "packages/strands-integration" },
 ]
 
 [[package]]
@@ -1709,15 +1710,37 @@ requires-dist = [
 ]
 
 [[package]]
+name = "strands-integration"
+version = "0.1.0"
+source = { editable = "packages/strands-integration" }
+dependencies = [
+    { name = "strands-agents", extra = ["openai"] },
+]
+
+[package.metadata]
+requires-dist = [{ name = "strands-agents", extras = ["openai"], specifier = "==1.64.0" }]
+
+[[package]]
 name = "strands-postgres"
 version = "0.1.0"
 source = { editable = "packages/strands-postgres" }
 dependencies = [
+    { name = "psycopg", extra = ["binary"] },
     { name = "sqlalchemy" },
 ]
 
+[package.optional-dependencies]
+pgque = [
+    { name = "pgque-py" },
+]
+
 [package.metadata]
-requires-dist = [{ name = "sqlalchemy", specifier = ">=2.0,<3" }]
+requires-dist = [
+    { name = "pgque-py", marker = "extra == 'pgque'", specifier = "==0.3.0rc2" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
+    { name = "sqlalchemy", specifier = ">=2.0,<3" },
+]
+provides-extras = ["pgque"]
 
 [[package]]
 name = "testcontainers"
