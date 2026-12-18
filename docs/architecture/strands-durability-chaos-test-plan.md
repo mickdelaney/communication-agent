@@ -3,10 +3,11 @@
 ## Purpose
 
 Establish what survives failures in Strands itself, then compare Dapr Workflow
-with the PostgreSQL event-sourced process manager. Both remain viable options;
-the aim is to validate observable recovery properties and make the tradeoffs
-explicit, not to reproduce Diagrid’s product or treat its marketing claims as
-guarantees for open-source Dapr.
+with the PostgreSQL event-sourced process manager using both its built-in poller
+and PgQue dispatch. These remain viable options; the aim is to validate
+observable recovery properties and make the tradeoffs explicit, not to
+reproduce Diagrid’s product or treat its marketing claims as guarantees for
+open-source Dapr.
 
 This plan assumes every mutating API has an idempotency mechanism. The suite
 still verifies that retries use the same operation key and that the API returns
@@ -51,7 +52,15 @@ checkpoint granularity in every result.
    per process transition; the support-ticket triage handler commits four
    separate read-only transitions. Its stream head and append-only event log
    are application-owned and can rebuild the process projection.
-4. **Stepwise Dapr target:** one model/tool boundary per Dapr activity, with a
+4. **PostgreSQL + PgQue dispatch:** the same process/event tables and lease
+   protocol, with PgQue delivering process IDs instead of the `SKIP LOCKED`
+   poller. Submission and queue publication, and process claim and queue ack,
+   are each one database transaction. PgQue 0.3.0-rc.2 routes by process ID to
+   fixed leased slots. Four worker threads can run separate Strands handlers;
+   each slot is released before long model work. A Docker test holds one
+   handler open and verifies a second process can start concurrently. This is
+   only a local behavior check, not a throughput or scalability benchmark.
+5. **Stepwise Dapr target:** one model/tool boundary per Dapr activity, with a
    persisted Strands checkpoint and session archive. This remains a future
    implementation; compare it with the working PostgreSQL multi-step triage
    path when deciding whether Dapr adds enough value.
@@ -60,8 +69,11 @@ The current code has different retry defaults that must be recorded in reports:
 the normal Dapr whole-turn workflow has no activity retry policy; the Dapr
 read-only chaos workflow retries its activities up to three attempts; and the
 PostgreSQL manager retries handler failures up to five attempts with backoff.
-The process manager currently retries all handler exceptions alike. Do not
-retry an unknown tool mutation without an API-owned key.
+The PgQue variant uses the same process attempt budget and uses PgQue's retry
+queue to delay wakeups until the process backoff expires. Its ticker and retry
+maintenance currently run in the agent worker. The process manager retries all
+handler exceptions alike. Do not retry an unknown tool mutation without an
+API-owned key.
 
 Keep the task read-only for the primary matrix. Add one controlled ticket
 submission/amendment phase only after idempotency instrumentation is available.
@@ -127,6 +139,11 @@ same evidence bundle, and repeat at least three times to catch races.
 | C2 | Two turns target the same Strands session | Submit concurrent turns with the same session ID | Ordering is explicit: serialize/reject/queue, or prove safe concurrency; no lost or interleaved conversation snapshot |
 | V1 | Restart with pending old-version process | Change handler/event code while a process is pending | Old event payloads are read or migrated; incompatible versions fail visibly and are recoverable |
 | V2 | Rebuild PostgreSQL stream projection | Corrupt a copy of a stream row, then rebuild from events | State/version/status match the committed stream; an in-flight lease is treated as interrupted and can repeat its current step |
+| Q1 | Process row/event commit succeeds but PgQue publish or caller response is lost | Interrupt the request around commit, then retry with the same idempotency key | Process creation and wakeup are atomic; retry returns one process ID and does not strand accepted work |
+| Q2 | PgQue batch is acknowledged with the process lease claim, then worker dies before handler starts | Kill immediately after the claim transaction commits | The lease scanner emits one recovery wakeup; the replacement claims the process after lease expiry |
+| Q3 | PgQue ticker stops while work is enqueued | Pause ticker calls, submit work, then restore ticking | Work remains pending and becomes visible after ticking resumes; no false completion is reported |
+| Q4 | Retry or rotation maintenance stops after a failed step | Pause `maint_retry_events`, inject a retryable handler failure, then restore maintenance | Process history shows the retry; the delayed wakeup is eventually delivered or reaches a visible dead-letter state, never silent completion |
+| Q5 | Several process messages land in one PgQue batch | Submit a burst of runs with the single-worker prototype | Every ready process is eventually claimed once per attempt; batch re-publication does not lose or starve later messages |
 
 For **Strands Graph**, add a separate conditional case: have node A commit a
 visible marker, node B fail, then restart. Count whether A repeats and whether
@@ -178,7 +195,8 @@ a single “durable” pass/fail label.
    four-step task without faults; validate event/tracing correlation and final
    state.
 2. **Single-worker crash boundaries:** W1–W5 on Strands baseline, current
-   whole-turn Dapr, current whole-turn PostgreSQL, then both stepwise prototypes.
+   whole-turn Dapr, PostgreSQL polling, PostgreSQL + PgQue, then both stepwise
+   prototypes. Include Q1–Q5 for PgQue.
 3. **Side effects and retries:** T1–T2 and R1–R4 with idempotency-key receipts
    and API/database assertions.
 4. **Worker coordination:** L1–L2 and C1–C2 at one and then multiple replicas.
