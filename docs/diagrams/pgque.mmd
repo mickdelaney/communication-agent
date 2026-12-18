@@ -1,0 +1,16 @@
+flowchart LR
+  app[Elevate app] -->|Kafka: Protobuf task event| kafka[(Kafka)]
+  kafka -->|Dapr Pub/Sub delivery| ingress[Agent ingress
+validate + persist, then ACK]
+  ingress -->|single Postgres transaction| stream[(agent_processes
++ agent_process_events)]
+  ingress -->|same transaction: enqueue process_id| queue[(PgQue 0.3
+partition_key = process_id)]
+  queue -->|keyed wakeup| workers[Partitioned dispatch workers
+lease slot, claim process]
+  workers -->|release queue slot before long work| strands[Strands workflow
+LLM/tool steps]
+  strands -->|commit process state/event| stream
+  strands -->|enqueue next step wakeup| queue
+  stream -.->|authoritative process state, audit history| note1[Process manager]
+  queue -.->|delivery, retries, partition slots| note2[Dispatch only]

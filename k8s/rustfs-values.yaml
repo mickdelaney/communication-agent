@@ -1,0 +1,23 @@
+mode:
+  standalone:
+    enabled: true
+  distributed:
+    enabled: false
+
+replicaCount: 1
+drivesPerNode: 1
+
+secret:
+  existingSecret: rustfs-credentials
+
+storageclass:
+  name: standard
+  dataStorageSize: 5Gi
+  logStorageSize: ""
+
+config:
+  rustfs:
+    obs_log_directory: ""
+
+ingress:
+  enabled: false
